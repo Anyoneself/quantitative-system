@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from analysis.divergence import DivergenceResult
 from analysis.fund_flow import FundFlowResult
 from analysis.indicators import IndicatorResult
 from analysis.ml_model import MlPrediction
 from analysis.patterns import PatternResult
+from analysis.regime import MarketRegime
 
 
 @dataclass(frozen=True)
@@ -22,6 +23,31 @@ class Advice:
     ml_prediction: MlPrediction | None
     fund_flow: FundFlowResult | None = None
     divergence: DivergenceResult | None = None
+    contributions: list[dict] = field(default_factory=list)
+    insight: dict | None = None
+
+
+class _ScoreLedger:
+    """记录每一项加减分，使最终评分可以逐项归因。"""
+
+    def __init__(self) -> None:
+        self.score = 0
+        self.items: list[dict] = []
+
+    def base(self, points: int, label: str, detail: str) -> None:
+        self.score = _clamp_score(points)
+        self.items.append({"key": "model", "label": label, "group": "模型", "points": self.score, "detail": detail})
+
+    def add(self, points: int, key: str, label: str, group: str, detail: str) -> None:
+        before = self.score
+        self.score = _clamp_score(before + points)
+        self.items.append({"key": key, "label": label, "group": group, "points": self.score - before, "detail": detail})
+
+    def cap(self, limit: int, key: str, label: str, detail: str) -> None:
+        if self.score > limit:
+            before = self.score
+            self.score = limit
+            self.items.append({"key": key, "label": label, "group": "门禁", "points": limit - before, "detail": detail})
 
 
 def make_no_data_advice(message: str) -> Advice:
@@ -44,16 +70,21 @@ def generate_advice(
     ml_prediction: MlPrediction | None,
     fund_flow: FundFlowResult | None = None,
     divergence: DivergenceResult | None = None,
+    regime: MarketRegime | None = None,
 ) -> Advice:
-    score = 0
+    ledger = _ScoreLedger()
     reasons: list[str] = []
     evidence: list[str] = []
     risks: list[str] = []
     observations: list[str] = []
 
     if ml_prediction:
-        score = round(ml_prediction.buy_probability * 100)
         horizon_text = _horizon_text(ml_prediction.horizon_days)
+        ledger.base(
+            round(ml_prediction.buy_probability * 100),
+            f"{ml_prediction.algorithm_name}达标概率",
+            f"{horizon_text}扣费后达标概率 {_format_percent(ml_prediction.buy_probability)}，训练样本 {ml_prediction.sample_count} 个。",
+        )
         reasons.append(
             f"{ml_prediction.algorithm_name}模型基于历史量价数据，给出的{horizon_text}历史达标占比为 "
             f"{ml_prediction.buy_probability * 100:.2f}%。"
@@ -79,7 +110,7 @@ def generate_advice(
         risks.append("历史样本不足，机器学习模型无法形成可靠预测。")
 
     if fund_flow:
-        score = _clamp_score(score + fund_flow.fund_flow_score_adjustment)
+        ledger.add(fund_flow.fund_flow_score_adjustment, "fund_flow", f"资金流·{fund_flow.signal}", "资金", fund_flow.explanation)
         evidence.append(f"资金流向：{fund_flow.explanation}")
         if fund_flow.fund_flow_score_adjustment > 0:
             reasons.append(f"资金流向确认偏正面：{fund_flow.explanation}")
@@ -89,7 +120,9 @@ def generate_advice(
             observations.append(f"资金流向分歧：{fund_flow.explanation}")
 
     if divergence:
-        score = _clamp_score(score + divergence.bullish_score_adjustment)
+        if divergence.bullish_score_adjustment:
+            ledger.add(divergence.bullish_score_adjustment, "divergence", f"背驰·{divergence.signal}", "动能",
+                       "；".join(divergence.reasons))
         evidence.append(f"背驰信号：{divergence.signal}，置信度 {divergence.confidence}，依据：{'；'.join(divergence.reasons)}")
         if divergence.bullish_divergence:
             reasons.append(
@@ -140,32 +173,32 @@ def generate_advice(
             f"{indicators.volume_ratio_5d:.2f} 倍，且仍在 20 日均线上方，抛压相对可控。"
         )
     if patterns.macd_golden_cross_above_zero:
-        score = _clamp_score(score + 6)
+        ledger.add(6, "macd_golden_cross_above_zero", "MACD 零轴上金叉", "动能", "DIF 与 DEA 均在零轴上方且形成金叉。")
         reasons.append("MACD 在零轴上方形成金叉，趋势动能偏强，买入观察分提高。")
     elif patterns.macd_golden_cross:
-        score = _clamp_score(score + 3)
+        ledger.add(3, "macd_golden_cross", "MACD 金叉", "动能", "DIF 上穿 DEA。")
         reasons.append("MACD 形成金叉，短线动能有修复迹象，但仍需结合价格位置和资金流确认。")
     if patterns.macd_histogram_expanding:
-        score = _clamp_score(score + 3)
+        ledger.add(3, "macd_histogram_expanding", "MACD 柱体扩张", "动能", f"MACD 柱 {indicators.macd_histogram:.4f}，较前值 {indicators.macd_histogram_prev:.4f} 扩大。")
         reasons.append("MACD 柱体为正且继续扩大，动能正在增强。")
     if patterns.macd_dead_cross:
-        score = _clamp_score(score - 6)
+        ledger.add(-6, "macd_dead_cross", "MACD 死叉", "动能", "DIF 下穿 DEA。")
         risks.append("MACD 形成死叉，短线动能转弱，降低买入评分。")
     elif patterns.macd_histogram_shrinking:
-        score = _clamp_score(score - 3)
+        ledger.add(-3, "macd_histogram_shrinking", "MACD 柱体收缩", "动能", f"MACD 柱 {indicators.macd_histogram:.4f}，较前值 {indicators.macd_histogram_prev:.4f} 回落。")
         risks.append("MACD 柱体走弱，动能边际下降，需要等待进一步确认。")
     if patterns.doji_reversal:
-        score = _clamp_score(score + 4)
+        ledger.add(4, "doji_reversal", "低位十字星", "形态", "实体占振幅不足 18%，且处于 20 日低点附近。")
         reasons.append(
             "低位附近出现十字星形态，说明短线多空分歧加大，可能进入止跌观察区。"
         )
     if patterns.long_lower_shadow:
-        score = _clamp_score(score + 4)
+        ledger.add(4, "long_lower_shadow", "长下影线", "形态", "下影线占振幅 45% 以上且明显长于上影线。")
         reasons.append(
             "当日 K 线出现较长下影线，盘中下探后有资金承接，短线抛压有缓和迹象。"
         )
     if patterns.low_position_rebound:
-        score = _clamp_score(score + 6)
+        ledger.add(6, "low_position_rebound", "低位止跌反弹", "形态", f"收盘接近 20 日低点 {indicators.low_20d_prev:.2f}，当日跌幅未超过 3%。")
         reasons.append(
             f"价格接近 20 日低点 {indicators.low_20d_prev:.2f} 后出现止跌反弹信号，可进入反弹观察。"
         )
@@ -198,36 +231,39 @@ def generate_advice(
             f"{indicators.volume_ratio_5d:.2f} 倍，短线卖压上升。"
         )
     if patterns.first_day_high_breakout_with_volume:
-        score = _clamp_score(score + 8)
+        ledger.add(8, "first_day_high_breakout", "放量突破首日高点", "位置", f"首日高点 {indicators.first_day_high:.2f}。")
         reasons.append(
             f"新股样本内放量突破首日高点 {indicators.first_day_high:.2f}，"
             f"成交量为 5 日均量 {indicators.volume_ratio_5d:.2f} 倍，说明上市初期压力位被资金主动突破。"
         )
     if patterns.yearline_breakout_with_volume:
-        score = _clamp_score(score + 10)
+        ledger.add(10, "yearline_breakout", "放量站上年线", "位置", f"收盘 {indicators.close:.2f}，年线 {indicators.ma250:.2f}，量比 {indicators.volume_ratio_5d:.2f}。")
         reasons.append(
             f"收盘价 {indicators.close:.2f} 放量站上年线 {indicators.ma250:.2f}，"
             f"且年线从 {indicators.ma250_prev:.2f} 抬升至 {indicators.ma250:.2f}，长期趋势出现修复信号。"
         )
     if patterns.yearline_pullback_low_volume:
-        score = _clamp_score(score + 12)
+        ledger.add(12, "yearline_pullback", "年线上缩量回踩", "位置", f"收盘 {indicators.close:.2f} 贴近年线 {indicators.ma250:.2f}，量比 {indicators.volume_ratio_5d:.2f}。")
         reasons.append(
             f"股价站上年线后缩量回踩，收盘价 {indicators.close:.2f} 距年线 {indicators.ma250:.2f} 较近，"
             f"成交量只有 5 日均量 {indicators.volume_ratio_5d:.2f} 倍，符合强势股回档观察思路。"
         )
     if patterns.ma250_turning_up and not patterns.yearline_breakout_with_volume:
-        score = _clamp_score(score + 4)
+        ledger.add(4, "ma250_turning_up", "年线拐头向上", "位置", f"年线由 {indicators.ma250_prev:.2f} 升至 {indicators.ma250:.2f}。")
         reasons.append(
             f"年线从 {indicators.ma250_prev:.2f} 抬升至 {indicators.ma250:.2f}，长期趋势开始向上拐头。"
         )
     if indicators.ma250 > 0 and not patterns.close_above_ma250:
-        score = _clamp_score(score - 8)
+        ledger.add(-8, "below_ma250", "收盘低于年线", "位置", f"收盘 {indicators.close:.2f} 低于年线 {indicators.ma250:.2f}。")
         risks.append(
             f"收盘价 {indicators.close:.2f} 仍低于年线 {indicators.ma250:.2f}，"
             "长期趋势尚未修复，按强势股回档策略应先等重新站上年线。"
         )
 
-    score = _apply_model_gate(score, ml_prediction, risks)
+    if regime is not None:
+        _apply_regime(ledger, regime, reasons, risks, observations)
+    _apply_model_gate(ledger, ml_prediction, risks)
+    score = ledger.score
     observations.extend(_build_observations(indicators, patterns))
     action = _map_score_to_action(score)
     reasons.insert(0, _build_action_summary(action, score, indicators, ml_prediction))
@@ -248,7 +284,20 @@ def generate_advice(
         ml_prediction=ml_prediction,
         fund_flow=fund_flow,
         divergence=divergence,
+        contributions=ledger.items,
     )
+
+
+def _apply_regime(ledger: _ScoreLedger, regime: MarketRegime, reasons: list[str], risks: list[str],
+                  observations: list[str]) -> None:
+    detail = f"{regime.name} {regime.trend}市 · 波动{regime.volatility_level} · 建议总仓位上限 {regime.exposure_cap * 100:.0f}%。"
+    ledger.add(regime.score_adjustment, "regime", f"市场环境·{regime.label}", "环境", detail)
+    if regime.score_adjustment > 0:
+        reasons.append(f"市场环境配合：{regime.summary}")
+    elif regime.score_adjustment < 0:
+        risks.append(f"市场环境不利，买入评分下调 {regime.score_adjustment}：{regime.summary}")
+    else:
+        observations.append(f"市场环境中性：{regime.summary}")
 
 
 def _map_score_to_action(score: int) -> str:
@@ -265,17 +314,18 @@ def _clamp_score(score: int) -> int:
     return max(0, min(100, score))
 
 
-def _apply_model_gate(score: int, prediction: MlPrediction | None, risks: list[str]) -> int:
+def _apply_model_gate(ledger: _ScoreLedger, prediction: MlPrediction | None, risks: list[str]) -> None:
     if prediction is None:
         risks.append("缺少可评估的模型结果，技术形态不能单独触发买入建议。")
-        return min(score, 44)
+        ledger.cap(44, "gate_no_model", "缺少模型结果封顶", "没有可评估的模型概率，评分最高 44。")
+        return
     if prediction.buy_probability < 0.45:
         risks.append("模型分数低于风险下限，其他相关技术信号不能将结论提升为买入。")
-        return min(score, 44)
+        ledger.cap(44, "gate_low_probability", "模型概率低于 45% 封顶", "模型概率低于风险下限，技术加分不能把结论抬到买入。")
+        return
     if prediction.buy_probability < 0.60:
         # 技术指标与模型特征高度相关，避免重复加分把中等模型信号误当成高胜率信号
-        return min(score, 59)
-    return score
+        ledger.cap(59, "gate_medium_probability", "模型概率低于 60% 封顶", "技术指标与模型特征相关，中等概率下评分最高 59。")
 
 
 def _horizon_text(horizon_days: int) -> str:

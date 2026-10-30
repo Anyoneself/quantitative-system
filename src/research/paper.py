@@ -102,7 +102,7 @@ def _require_today(dataset: ResearchDataset, now: datetime) -> None:
 
 def create_session(
     dataset: ResearchDataset, strategy: StrategyConfig, simulation: SimulationConfig,
-    root: str | Path | None = None, *, now: datetime | None = None,
+    root: str | Path | None = None, *, now: datetime | None = None, provenance: dict | None = None,
 ) -> dict:
     now = _now(now)
     _check_code()
@@ -139,6 +139,8 @@ def create_session(
                         "公司行动、证券状态及完整交易日历尚未独立核验，实盘始终禁用。",
                         "本地哈希仅检查意外改写，不是第三方可信时间戳或防篡改审计。"],
     }
+    if provenance is not None:
+        state["provenance"] = deepcopy(provenance)
     path = _directory(session_id, root or paper_root())
     path.mkdir(parents=True)
     _save(path, state, event="CREATE")
@@ -336,7 +338,8 @@ def advance_from_public(session_id: str, root: str | Path | None = None, *,
             raise
 
 
-def watch_session(session_id: str, *, interval_seconds: int = 1800, once: bool = False, emit=print) -> None:
+def watch_session(session_id: str, *, interval_seconds: int = 1800, once: bool = False, emit=print,
+                  stop_event=None) -> None:
     if isinstance(interval_seconds, bool) or not isinstance(interval_seconds, int) or not 60 <= interval_seconds <= 86400:
         raise ValueError("观察间隔必须在 60 到 86400 秒之间。")
     path = _directory(session_id, paper_root())
@@ -344,6 +347,8 @@ def watch_session(session_id: str, *, interval_seconds: int = 1800, once: bool =
     with _locked(path, ".watch.lock"):
         try:
             while True:
+                if stop_event is not None and stop_event.is_set():
+                    return
                 try:
                     state = load_session(session_id)
                 except RuntimeError:
@@ -351,7 +356,10 @@ def watch_session(session_id: str, *, interval_seconds: int = 1800, once: bool =
                     emit(canonical_json({"session_id": session_id, "status": "BUSY"}))
                     if once:
                         return
-                    time.sleep(interval_seconds)
+                    if stop_event is not None:
+                        stop_event.wait(interval_seconds)
+                    else:
+                        time.sleep(interval_seconds)
                     continue
                 if state["status"] == "PAUSED":
                     emit(canonical_json({"session_id": session_id, "status": "PAUSED"}))
@@ -379,6 +387,9 @@ def watch_session(session_id: str, *, interval_seconds: int = 1800, once: bool =
                     emit(canonical_json({"session_id": session_id, "status": "WAITING", "last_date": state["last_date"]}))
                 if once:
                     return
-                time.sleep(interval_seconds)
+                if stop_event is not None:
+                    stop_event.wait(interval_seconds)
+                else:
+                    time.sleep(interval_seconds)
         finally:
             write_heartbeat(path, worker_id, interval_seconds, "STOPPED", _now(None))

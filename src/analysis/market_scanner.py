@@ -5,12 +5,14 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import asdict, dataclass, replace
+from collections import Counter
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from analysis.scanner import ScanResult
 from analysis.advisor import Advice
+from analysis.regime import cached_market_regime, load_market_regime, regime_payload
 from analysis.service import build_advice
 from data.errors import DataRefreshError, DataSourceUnavailable
 from data.public_sources import (
@@ -55,6 +57,9 @@ class MarketScanSnapshot:
     universe_shortfall: int = 0
     successful_count: int = 0
     deferred_count: int = 0
+    regime: dict | None = None
+    action_counts: dict = field(default_factory=dict)
+    score_summary: dict = field(default_factory=dict)
 
 
 class MarketScanner:
@@ -74,6 +79,8 @@ class MarketScanner:
         self._scanned_count = 0
         self._total_count = 0
         self._top_results: list[ScanResult] = []
+        self._action_counts: Counter = Counter()
+        self._scores: list[int] = []
         self._last_started_at = ""
         self._last_finished_at = ""
         self._error = ""
@@ -184,6 +191,9 @@ class MarketScanner:
                     if self._universe_fetched_at else 0,
                 successful_count=max(0, self._scanned_count - self._failed_count),
                 deferred_count=self._deferred_count,
+                regime=regime_payload(cached_market_regime()),
+                action_counts=dict(self._action_counts),
+                score_summary=_score_summary(self._scores),
             )
 
     def _mark_changed_locked(self, *, completed: bool = False) -> None:
@@ -297,6 +307,8 @@ class MarketScanner:
             self._scanned_count = 0
             self._total_count = 0
             self._top_results = []
+            self._action_counts = Counter()
+            self._scores = []
             self._last_started_at = _format_time(time.time())
             self._last_finished_at = ""
             self._error = ""
@@ -475,6 +487,8 @@ class MarketScanner:
             self._cached_count += int(bool(result and result.cached))
             self._last_completed = f"{result.name} {result.symbol}" if result else "行情不足或请求失败"
             if result and result.action in {"BUY", "WATCH", "HOLD", "AVOID"}:
+                self._action_counts[result.action] += 1
+                self._scores.append(result.score)
                 self._top_results.append(result)
                 self._top_results.sort(key=lambda item: (item.score, item.probability), reverse=True)
                 self._top_results = self._top_results[:max(1, min(10, top_n))]
@@ -523,7 +537,10 @@ def _analyze_market_stock(symbol: str, name: str, algorithm: str) -> ScanResult 
     advice = build_advice(symbol, bars, algorithm)
     if not advice.indicators or not advice.ml_prediction:
         return None
-    as_of = datetime.fromisoformat(str(advice.indicators.analysis_date)).date()
+    # 以最后一根完整日线的日期判断新鲜度；analysis_date 只是运行日期。
+    as_of = datetime.fromisoformat(
+        str(getattr(advice.indicators, "data_end_date", None) or advice.indicators.analysis_date)
+    ).date()
     if not 0 <= (datetime.now(ZoneInfo("Asia/Shanghai")).date() - as_of).days <= 7:
         return None
     risks = list(advice.risks)
@@ -542,7 +559,48 @@ def _analyze_market_stock(symbol: str, name: str, algorithm: str) -> ScanResult 
         analysis_date=as_of.isoformat(), price=advice.indicators.close, quote_source=source,
         reasons=tuple(advice.reasons), evidence=tuple(advice.evidence),
         risks=tuple(risks), observations=tuple(advice.observations),
+        **_insight_fields(advice),
     )
+
+
+def _insight_fields(advice: Advice) -> dict:
+    insight = advice.insight or {}
+    confidence = insight.get("confidence") or {}
+    relative = insight.get("relative_strength") or {}
+    levels = insight.get("key_levels") or {}
+    plan = insight.get("plan") or {}
+    return {
+        "drivers": tuple(insight.get("drivers") or ()),
+        "confidence_label": confidence.get("label", ""),
+        "confidence_score": confidence.get("score"),
+        "relative_strength_label": relative.get("label", ""),
+        "excess_return_20d": relative.get("excess_20d"),
+        "stop_price": levels.get("stop_price"),
+        "stop_pct": levels.get("stop_pct"),
+        "position_pct": plan.get("position_pct"),
+        "reward_risk": levels.get("reward_risk"),
+        "contributions": tuple(advice.contributions),
+    }
+
+
+def refresh_market_regime_async() -> threading.Thread:
+    """由 Web 层在启动扫描前调用；市场环境只是辅助信息，失败不影响扫描。"""
+    thread = threading.Thread(target=load_market_regime, name="market-regime", daemon=True)
+    thread.start()
+    return thread
+
+
+def _score_summary(scores: list[int]) -> dict:
+    if not scores:
+        return {"count": 0, "average": None, "max": None, "buy_ratio": None}
+    ordered = sorted(scores)
+    return {
+        "count": len(scores),
+        "average": round(sum(scores) / len(scores), 1),
+        "max": ordered[-1],
+        "median": ordered[len(ordered) // 2],
+        "buy_ratio": round(sum(1 for value in scores if value >= 60) / len(scores), 4),
+    }
 
 
 def _is_excluded_market_symbol(symbol: str) -> bool:

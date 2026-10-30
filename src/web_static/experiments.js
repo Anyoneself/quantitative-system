@@ -111,10 +111,14 @@ function setExperimentState(state) {
     document.querySelector(`#experiment-${name}`).classList.toggle("hidden", state !== name);
   });
   document.querySelector("#experiment-download").disabled = state !== "result";
+  document.querySelector("#experiment-paper").disabled = state !== "result" || !currentExperiment || currentExperiment.synthetic;
 }
 
 function renderExperiment(report) {
   currentExperiment = report;
+  setText("#experiment-provenance", report.provenance
+    ? `${report.provenance.strategy_name} v${report.provenance.strategy_version} · 数据 ${report.data_hash.slice(0, 12)} · 代码 ${report.code_hash.slice(0, 12)}`
+    : `独立实验 · 数据 ${report.data_hash.slice(0, 12)} · 代码 ${report.code_hash.slice(0, 12)}`);
   experimentOrderPage = 0;
   const result = report.out_of_sample;
   const metrics = result.summary;

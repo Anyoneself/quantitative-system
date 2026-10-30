@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "quant-web",
+      "runtimeExecutable": ".venv/bin/python",
+      "runtimeArgs": ["-c", "import sys; sys.path.insert(0, 'src'); import web; raise SystemExit(web.main(['--port', '8000']))"],
+      "port": 8000
+    }
+  ]
+}

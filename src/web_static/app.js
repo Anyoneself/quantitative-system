@@ -77,6 +77,8 @@ const dashboardRangeDays = {
 setupNavigation();
 setupDashboard();
 setupMarketActions();
+setupEvaluationActions();
+setupBacktestActions();
 setTradeDate();
 window.addEventListener("DOMContentLoaded", () => {
   navigateTo(window.location.hash.slice(1) || "overview");
@@ -117,6 +119,12 @@ function setupNavigation() {
   });
 
   document.querySelector("#refresh-button").addEventListener("click", () => {
+    if (["workbench", "research", "backtest", "experiments", "paper"].includes(currentPage)) {
+      if (currentPage === "paper") loadPaperSessions(paperSelectedId || null);
+      else if (currentPage === "experiments") loadExperimentHistory(currentExperiment?.run_id);
+      else loadResearchWorkbench();
+      return;
+    }
     if (currentPage === "overview") {
       loadDashboard();
       return;
@@ -227,6 +235,7 @@ function setupMarketActions() {
       if (version !== singleAnalysisVersion) return;
       renderAdvice(payload);
       renderSellAdvice(sellAdvice);
+      if (typeof renderInsight === "function") renderInsight(payload);
       setState("result");
       updateGlobalTime(payload.advice?.indicators?.analysis_date);
       requestAnimationFrame(() => {
@@ -255,7 +264,8 @@ function setupMarketActions() {
 }
 
 function navigateTo(page, mode = "scan") {
-  const targetPage = page === "client" ? "settings" : ["overview", "market", "trade", "automation", "settings"].includes(page) ? page : "overview";
+  const researchPages = ["workbench", "research", "backtest", "experiments", "paper"];
+  const targetPage = page === "client" ? "settings" : ["overview", "market", "trade", "automation", "settings", ...researchPages].includes(page) ? page : "overview";
   if (currentPage === "market" && targetPage !== "market") {
     stopMarketUpdates();
     cancelSingleAnalysis();
@@ -266,7 +276,8 @@ function navigateTo(page, mode = "scan") {
     node.classList.toggle("active", node.dataset.pagePanel === targetPage);
   });
   document.querySelectorAll(".nav-item[data-page]").forEach((node) => {
-    node.classList.toggle("active", node.dataset.page === targetPage);
+    node.classList.toggle("active", node.dataset.page === targetPage
+      || (node.dataset.page === "workbench" && researchPages.includes(targetPage)));
   });
   window.history.replaceState(null, "", `#${targetPage}`);
   closeSidebar();
@@ -275,12 +286,25 @@ function navigateTo(page, mode = "scan") {
     const activeRange = document.querySelector("[data-range].active")?.dataset.range || "ytd";
     requestAnimationFrame(() => renderEquityChart(equityPayload, activeRange));
     loadDashboard();
+    if (typeof loadMarketRegime === "function") loadMarketRegime();
   }
   if (["settings", "trade", "automation"].includes(targetPage)) loadClientConnection();
   if (targetPage === "market") {
     loadClientConnection();
     setMode(mode);
   }
+  if (targetPage === "workbench" && typeof loadResearchWorkbench === "function") loadResearchWorkbench();
+  if (targetPage === "experiments" && typeof loadExperimentHistory === "function") {
+    loadExperimentHistory(currentExperiment?.run_id);
+    requestAnimationFrame(drawExperimentChart);
+  }
+  if (targetPage === "paper" && typeof loadPaperSessions === "function") loadPaperSessions(paperSelectedId || null);
+  document.querySelectorAll(".research-tabs a").forEach(node => {
+    const active = node.getAttribute("href") === `#${targetPage}`;
+    node.classList.toggle("active", active);
+    if (active) node.setAttribute("aria-current", "page");
+    else node.removeAttribute("aria-current");
+  });
 }
 
 function closeSidebar() {
@@ -2019,6 +2043,7 @@ function renderMarketScan(snapshot) {
   setText("#scan-coverage-note", shortfall ? `已遍历本类股票池：符合板块条件的股票共 ${snapshot.total_count || 0} 只，较目标 ${target} 只少 ${shortfall} 只。` : "");
   document.querySelector("#scan-coverage-note").classList.toggle("hidden", shortfall === 0);
   setText("#scan-industry-status", `行业来源：新浪行业分类 · ${snapshot.industry_status || "等待更新"}`);
+  if (typeof renderScanContext === "function") renderScanContext(snapshot);
 
   const tbody = document.querySelector("#scan-results");
   if (newRun) tbody.replaceChildren();
@@ -2038,8 +2063,9 @@ function renderMarketScan(snapshot) {
       row.children[1].lastChild.className = "stock-industry";
       row.children[2].append(document.createElement("span"), document.createElement("small"));
       row.children[2].lastChild.className = "stock-quote-source";
-      row.children[4].append(document.createElement("span"), document.createElement("small"));
-      row.children[4].lastChild.className = "scan-action";
+      row.children[4].append(document.createElement("span"), document.createElement("small"), document.createElement("small"));
+      row.children[4].children[1].className = "scan-action";
+      row.children[4].lastChild.className = "scan-drivers";
       detailRow = document.createElement("tr");
       detailRow.className = "scan-detail-row";
       detailRow.id = `scan-detail-${item.symbol}`;
@@ -2072,10 +2098,13 @@ function renderMarketScan(snapshot) {
     const [price, quoteSource] = row.children[2].children;
     price.textContent = formatOptionalNumber(item.price);
     quoteSource.textContent = item.quote_source || "公开完整日线";
-    const [score, action] = row.children[4].children;
+    const [score, action, drivers] = row.children[4].children;
     score.textContent = item.score;
+    score.className = "scan-score";
+    score.dataset.action = item.action;
     action.textContent = actionText[item.action];
     action.dataset.action = item.action;
+    drivers.textContent = typeof scanRowDriversText === "function" ? scanRowDriversText(item) : "";
     row.children[2].title = item.quote_source || "公开完整日线";
     name.textContent = item.name;
     code.textContent = Number.isInteger(item.universe_rank) && item.universe_rank > 0
@@ -2111,7 +2140,8 @@ function renderMarketDetails(row, item) {
     ["完整风险", item.risks?.length ? item.risks : [item.risk]],
     ["量价证据", item.evidence || []],
     ["后续观察", item.observations || []],
-    ["行情来源", [item.quote_source || "公开完整日线", `分析日期：${item.analysis_date || "--"}`]],
+    ["交易计划", typeof scanPlanLines === "function" ? scanPlanLines(item) : []],
+    ["行情来源", [item.quote_source || "公开完整日线", `行情日期：${item.analysis_date || "--"}`]],
   ];
   const signature = JSON.stringify(sections);
   if (row.dataset.content === signature) return;
@@ -2231,7 +2261,7 @@ function drawStockChart(chart) {
   volumes.forEach((value, index) => {
     const x = pad + (index / Math.max(volumes.length - 1, 1)) * (width - pad * 2) - barWidth / 2;
     const barHeight = normalize(value, 0, maxVolume) * volumeHeight;
-    ctx.fillStyle = closes[index] >= opens[index] ? "rgba(7, 158, 107, 0.30)" : "rgba(217, 72, 95, 0.28)";
+    ctx.fillStyle = closes[index] >= opens[index] ? "rgba(224, 69, 58, 0.30)" : "rgba(15, 157, 110, 0.30)";
     ctx.fillRect(x, volumeTop + volumeHeight - barHeight, barWidth, barHeight);
   });
 
@@ -2252,8 +2282,8 @@ function drawCandles(ctx, opens, highs, lows, closes, minPrice, maxPrice, width,
     const highY = yForPrice(high, minPrice, maxPrice, chartHeight, pad);
     const lowY = yForPrice(low, minPrice, maxPrice, chartHeight, pad);
     const rising = close >= open;
-    ctx.strokeStyle = rising ? "#079e6b" : "#d9485f";
-    ctx.fillStyle = rising ? "rgba(7, 158, 107, 0.18)" : "rgba(217, 72, 95, 0.62)";
+    ctx.strokeStyle = rising ? "#e0453a" : "#0f9d6e";
+    ctx.fillStyle = rising ? "#ffffff" : "#0f9d6e";
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(x, highY);

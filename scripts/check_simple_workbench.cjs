@@ -1,4 +1,4 @@
-const { chromium } = require("playwright");
+const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 
@@ -231,9 +231,9 @@ async function main() {
       await page.goto(`${url}/#client`);
       await page.locator("#settings-page.active").waitFor();
       assert.deepEqual(await page.locator(".nav-item[data-page]").evaluateAll(nodes => nodes.map(n => n.dataset.page)),
-        ["overview", "market", "trade", "automation", "settings"]);
+        ["overview", "market", "workbench", "trade", "automation", "settings"]);
       assert.deepEqual(await page.locator("[data-page-panel]").evaluateAll(nodes => nodes.map(n => n.dataset.pagePanel)),
-        ["overview", "market", "trade", "automation", "settings"]);
+        ["overview", "market", "trade", "automation", "workbench", "research", "backtest", "experiments", "paper", "settings"]);
       assert.equal(await page.locator("#client-public-history").isChecked(), false);
       assert.equal(starts, 0);
 

@@ -27,6 +27,16 @@ class ScanResult:
     evidence: tuple[str, ...] = ()
     risks: tuple[str, ...] = ()
     observations: tuple[str, ...] = ()
+    drivers: tuple[str, ...] = ()
+    confidence_label: str = ""
+    confidence_score: int | None = None
+    relative_strength_label: str = ""
+    excess_return_20d: float | None = None
+    stop_price: float | None = None
+    stop_pct: float | None = None
+    position_pct: float | None = None
+    reward_risk: float | None = None
+    contributions: tuple[dict, ...] = ()
 
 
 @dataclass(frozen=True)

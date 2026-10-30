@@ -8,7 +8,7 @@
       content="QuantLab 提供账户总览、股票买入候选和持仓卖出建议。"
     />
     <title>QuantLab · 量化投资工作台</title>
-    <link rel="stylesheet" href="/styles.css?v=20260729-release-gate" />
+    <link rel="stylesheet" href="/styles.css?v=20261030-insight" />
   </head>
   <body>
     <div class="app-shell">
@@ -33,6 +33,10 @@
           <button class="nav-item" type="button" data-page="market">
             <span class="nav-icon" aria-hidden="true">⌁</span>
             <span>行情中心</span>
+          </button>
+          <button class="nav-item" type="button" data-page="workbench">
+            <span class="nav-icon" aria-hidden="true">⌬</span>
+            <span>研究工作台</span>
           </button>
           <button class="nav-item" type="button" data-page="trade">
             <span class="nav-icon" aria-hidden="true">⇄</span>
@@ -114,6 +118,33 @@
                 查看股票榜单
               </button>
             </header>
+
+            <section class="regime-hero" id="regime-panel" aria-label="市场环境">
+              <div class="regime-main">
+                <div class="regime-title-row">
+                  <span class="regime-badge" id="regime-badge" data-code="">读取中</span>
+                  <strong id="regime-index-name">沪深300</strong>
+                  <span id="regime-as-of" class="regime-as-of">--</span>
+                </div>
+                <div class="regime-price-row">
+                  <strong id="regime-close" class="regime-close">--</strong>
+                  <span id="regime-change" class="regime-change">--</span>
+                </div>
+                <p id="regime-summary" class="regime-summary">正在读取沪深300 收盘日线，判断当前市场环境。</p>
+                <ul id="regime-guidance" class="regime-guidance"></ul>
+              </div>
+              <div class="regime-side">
+                <canvas id="regime-sparkline" class="regime-sparkline" aria-label="沪深300 近 60 日收盘"></canvas>
+                <dl class="regime-stats">
+                  <div><dt>近 20 日</dt><dd id="regime-return-20d">--</dd></div>
+                  <div><dt>近 60 日</dt><dd id="regime-return-60d">--</dd></div>
+                  <div><dt>年化波动</dt><dd id="regime-volatility">--</dd></div>
+                  <div><dt>距 60 日高点</dt><dd id="regime-drawdown">--</dd></div>
+                  <div><dt>建议总仓位上限</dt><dd id="regime-exposure">--</dd></div>
+                  <div><dt>新买入评分调整</dt><dd id="regime-adjustment">--</dd></div>
+                </dl>
+              </div>
+            </section>
 
             <div class="dashboard-source-bar">
               <select id="dashboard-source" class="hidden" aria-label="数据来源">
@@ -460,6 +491,13 @@
                   <p id="scan-live-update" class="client-boundary" role="status" aria-live="polite">等待股票分析完成。</p>
                   <p id="scan-universe-status" class="client-boundary">股票池来源：新浪公开涨幅榜，非同花顺客户端直读。</p>
                   <p id="scan-coverage-note" class="client-boundary hidden" role="status"></p>
+                  <div id="scan-context" class="scan-context hidden">
+                    <div class="scan-regime" id="scan-regime">
+                      <span class="regime-badge" id="scan-regime-badge" data-code="">市场环境</span>
+                      <span id="scan-regime-text">尚未读取市场环境。</span>
+                    </div>
+                    <div class="scan-distribution" id="scan-distribution" aria-label="本轮结论分布"></div>
+                  </div>
                 </section>
                 <section class="panel scan-table-wrap">
                   <div class="table-scroll">
@@ -496,6 +534,7 @@
                         <a id="stock-link" href="#" target="_blank" rel="noreferrer">查看行情 ↗</a>
                       </p>
                       <h2 id="headline">--</h2>
+                      <p id="insight-headline" class="insight-headline"></p>
                     </div>
                     <div class="score-pair">
                       <div class="score-card buy-score-card">
@@ -518,7 +557,49 @@
                     <div><span>年线 MA250</span><strong id="ma250">--</strong></div>
                     <div><span>MACD</span><strong id="macd-summary">--</strong></div>
                     <div><span>首日高点</span><strong id="first-day-high">--</strong></div>
+                    <div><span>相对沪深300（20 日）</span><strong id="relative-strength">--</strong></div>
                   </div>
+                </section>
+
+                <section class="insight-grid" aria-label="评分归因与交易计划">
+                  <article class="panel insight-card">
+                    <header class="panel-header">
+                      <div><h2>评分构成</h2><p class="panel-description">每一项加减分如何得到最终评分</p></div>
+                      <span class="panel-status" id="score-breakdown-total">--</span>
+                    </header>
+                    <div id="score-breakdown" class="score-breakdown"></div>
+                  </article>
+                  <article class="panel insight-card">
+                    <header class="panel-header">
+                      <div><h2>置信度</h2><p class="panel-description">样本充足度 · 判别力 · 信号一致性</p></div>
+                      <span class="confidence-pill" id="confidence-label">--</span>
+                    </header>
+                    <div class="confidence-body">
+                      <div class="confidence-meter" aria-hidden="true"><i id="confidence-meter-fill"></i></div>
+                      <dl class="confidence-parts">
+                        <div><dt>样本充足度</dt><dd id="confidence-sample">--</dd></div>
+                        <div><dt>判别力</dt><dd id="confidence-decisiveness">--</dd></div>
+                        <div><dt>信号一致性</dt><dd id="confidence-agreement">--</dd></div>
+                      </dl>
+                      <ul id="confidence-notes" class="insight-notes"></ul>
+                    </div>
+                  </article>
+                  <article class="panel insight-card">
+                    <header class="panel-header">
+                      <div><h2>交易计划</h2><p class="panel-description">关键价位、止损与仓位（仅供人工判断）</p></div>
+                      <span class="panel-status" id="plan-style">--</span>
+                    </header>
+                    <div class="plan-body">
+                      <div class="plan-levels" id="plan-levels"></div>
+                      <div class="plan-position">
+                        <span>建议单票仓位上限</span>
+                        <strong id="plan-position">--</strong>
+                        <small id="plan-basis">--</small>
+                      </div>
+                      <p id="plan-entry" class="plan-note"></p>
+                      <p id="plan-invalidation" class="plan-note plan-invalidation"></p>
+                    </div>
+                  </article>
                 </section>
 
                 <section class="panel stock-chart-card">
@@ -680,11 +761,109 @@
             </div>
           </section>
 
-          <section class="page hidden" id="research-page" inert>
+          <section class="page research-route research-workspace" id="workbench-page" data-page-panel="workbench">
+            <header class="page-heading">
+              <div><p class="eyebrow">RESEARCH WORKSPACE</p><h1>研究工作台</h1></div>
+              <span class="status-badge">研究 / 模拟 · 实盘禁用</span>
+            </header>
+            <div class="research-toolbar">
+              <span id="workbench-status" role="status">尚未读取</span>
+              <button id="workbench-refresh" class="icon-button" type="button" title="刷新研究记录" aria-label="刷新研究记录">↻</button>
+            </div>
+            <p id="workbench-error" class="error-state hidden" role="alert"></p>
+            <section class="research-counts" aria-label="研究档案">
+              <div><span>数据快照</span><strong id="workbench-dataset-count">--</strong></div>
+              <div><span>固定策略版本</span><strong id="workbench-strategy-count">--</strong></div>
+              <div><span>待完成任务</span><strong id="workbench-job-count">--</strong></div>
+              <div><span>实验报告</span><strong id="workbench-report-count">--</strong></div>
+            </section>
+
+            <section class="experiment-section">
+              <h2>数据准备</h2>
+              <form id="workbench-data-form" class="research-form">
+                <label><span>快照名称</span><input id="workbench-data-name" maxlength="100" placeholder="例如：主板历史样本" required /></label>
+                <label><span>来源</span><select id="workbench-data-source">
+                  <option value="file">导入完整快照</option>
+                  <option value="public">采集公开未复权日线</option>
+                  <option value="demo">合成演示 · 非真实业绩</option>
+                </select></label>
+                <label id="workbench-data-file-label"><span>行情快照 JSON（≤ 19 MB）</span><input id="workbench-data-file" type="file" accept=".json,application/json" /></label>
+                <label id="workbench-symbols-label" class="hidden"><span>证券代码（最多 20 只）</span><input id="workbench-symbols" placeholder="600519,000001" /></label>
+                <label id="workbench-days-label" class="hidden"><span>采集日数</span><input id="workbench-days" type="number" min="60" max="3000" step="1" value="1200" /></label>
+                <label id="workbench-manifest-label" class="hidden"><span>历史证券池清单 JSON（可选）</span><input id="workbench-manifest" type="file" accept=".json,application/json" /></label>
+                <button id="workbench-data-submit" class="primary-button" type="submit">保存数据快照</button>
+              </form>
+              <p class="result-disclaimer" id="workbench-data-boundary">研究仅使用有来源和已知日期的冻结快照。</p>
+              <div class="table-scroll"><table class="data-table research-table">
+                <thead><tr><th>快照</th><th>类型 / 价格口径</th><th>行情区间</th><th>证券 / 日数</th><th>证券池生效日</th><th>数据体检</th><th>操作</th></tr></thead>
+                <tbody id="workbench-datasets"></tbody>
+              </table></div>
+              <div id="workbench-audit" class="hidden">
+                <header class="panel-header"><h3>快照数据体检</h3><span id="workbench-audit-status"></span></header>
+                <div class="table-scroll"><table class="data-table research-table">
+                  <thead><tr><th>检查</th><th>状态</th><th>观测与边界</th></tr></thead>
+                  <tbody id="workbench-data-checks"></tbody>
+                </table></div>
+              </div>
+            </section>
+
+            <section class="experiment-section">
+              <h2>策略版本</h2>
+              <form id="workbench-strategy-form">
+                <div class="research-form">
+                  <label><span>策略名称</span><input id="workbench-strategy-name" maxlength="80" placeholder="动量趋势组合" required /></label>
+                  <label><span>负责人</span><input id="workbench-strategy-owner" maxlength="80" placeholder="研究者姓名" required /></label>
+                  <label class="research-wide"><span>策略说明与停止条件</span><input id="workbench-strategy-description" maxlength="1000" placeholder="交易范围、买卖条件、停止条件" required /></label>
+                </div>
+                <details class="research-parameters" open>
+                  <summary>策略、交易成本与验证参数</summary>
+                  <div id="workbench-config"></div>
+                </details>
+                <div class="research-toolbar">
+                  <span id="workbench-version-origin">内置策略：动量、趋势、逆波动率配置</span>
+                  <button id="workbench-strategy-submit" class="primary-button" type="submit">保存固定版本</button>
+                </div>
+              </form>
+              <div class="table-scroll"><table class="data-table research-table">
+                <thead><tr><th>策略 / 版本</th><th>负责人</th><th>动量 / 调仓</th><th>模拟资金</th><th>来源实验</th><th>代码指纹</th><th>操作</th></tr></thead>
+                <tbody id="workbench-strategies"></tbody>
+              </table></div>
+            </section>
+
+            <section class="experiment-section">
+              <h2>实验任务</h2>
+              <form id="workbench-run-form" class="research-form">
+                <label><span>冻结数据快照</span><select id="workbench-run-dataset" required><option value="">请选择</option></select></label>
+                <label><span>固定策略版本</span><select id="workbench-run-strategy" required><option value="">请选择</option></select></label>
+                <button id="workbench-run-submit" class="primary-button" type="submit" disabled>提交研究任务</button>
+              </form>
+              <div class="table-scroll"><table class="data-table research-table">
+                <thead><tr><th>提交时间</th><th>任务</th><th>状态</th><th>结果 / 失败原因</th><th>操作</th></tr></thead>
+                <tbody id="workbench-jobs"></tbody>
+              </table></div>
+            </section>
+
+            <section class="experiment-section">
+              <header class="panel-header"><h2>实验档案与比较</h2><button id="workbench-compare" class="secondary-button" type="button" disabled>比较选中实验</button></header>
+              <div class="table-scroll"><table class="data-table research-table">
+                <thead><tr><th>选择</th><th>实验 / 数据</th><th>样本外收益</th><th>最大回撤</th><th>最终留出期</th><th>研究检查</th><th>操作</th></tr></thead>
+                <tbody id="workbench-experiments"></tbody>
+              </table></div>
+              <div id="workbench-comparison" class="hidden">
+                <p id="workbench-comparison-warning" class="result-disclaimer"></p>
+                <div class="table-scroll"><table class="data-table research-table">
+                  <thead><tr><th>实验</th><th>样本外收益</th><th>回撤</th><th>Sharpe</th><th>双倍成本收益</th><th>最终留出收益</th><th>基准毛收益</th><th>同数据已有实验</th></tr></thead>
+                  <tbody id="workbench-comparison-rows"></tbody>
+                </table></div>
+              </div>
+            </section>
+          </section>
+
+          <section class="page research-route" id="research-page" data-page-panel="research">
             <header class="page-heading">
               <div>
                 <p class="eyebrow">OUT-OF-SAMPLE RESEARCH</p>
-                <h1>策略研究</h1>
+                <h1>单股样本外验证</h1>
                 <p class="page-subtitle">验证段冻结阈值 · 测试段只评估不调参 · 成本后净收益</p>
               </div>
             </header>
@@ -763,7 +942,7 @@
             </section>
           </section>
 
-          <section class="page hidden" id="backtest-page" inert>
+          <section class="page research-route" id="backtest-page" data-page-panel="backtest">
             <header class="page-heading">
               <div>
                 <p class="eyebrow">STRATEGY BACKTEST</p>
@@ -871,7 +1050,7 @@
             </section>
           </section>
 
-          <section class="page hidden" id="experiments-page" inert>
+          <section class="page research-route" id="experiments-page" data-page-panel="experiments">
             <header class="page-heading">
               <div><p class="eyebrow">PORTFOLIO RESEARCH</p><h1>组合实验</h1></div>
               <span class="status-badge" id="experiment-mode">实盘禁用</span>
@@ -888,6 +1067,10 @@
               <label for="experiment-history">实验记录</label>
               <select id="experiment-history"><option value="">暂无实验</option></select>
               <button id="experiment-download" class="secondary-button" type="button" disabled>导出报告</button>
+            </div>
+            <div class="research-toolbar">
+              <span id="experiment-provenance" class="research-fingerprint">尚未选择实验</span>
+              <button id="experiment-paper" class="secondary-button" type="button" disabled>以冻结参数创建前向模拟</button>
             </div>
             <div id="experiment-error" class="error-state hidden" role="alert"></div>
             <div id="experiment-loading" class="feature-loading hidden" role="status"><div class="loader"></div><strong>实验运行中</strong></div>
@@ -943,7 +1126,7 @@
             </section>
           </section>
 
-          <section class="page hidden" id="paper-page" inert>
+          <section class="page research-route" id="paper-page" data-page-panel="paper">
             <header class="page-heading">
               <div><p class="eyebrow">FORWARD OBSERVATION</p><h1>前向模拟</h1></div>
               <span class="client-readonly">模拟资金 · 实盘禁用</span>
@@ -965,6 +1148,7 @@
               <button id="paper-recover" class="secondary-button hidden" type="button" disabled>恢复最新完整存档</button>
             </div>
             <div id="paper-error" class="error-state hidden" role="alert"></div>
+            <p id="paper-provenance" class="research-fingerprint"></p>
             <div id="paper-loading" class="feature-loading hidden" role="status"><div class="loader"></div><strong>模拟处理中</strong></div>
             <p id="paper-empty" class="experiment-empty">暂无前向观察记录</p>
             <section id="paper-result" class="hidden">
@@ -974,6 +1158,13 @@
                 <button id="paper-pause" class="secondary-button" type="button">暂停观察</button>
                 <button id="paper-resume" class="secondary-button" type="button" disabled>继续观察</button>
                 <label class="client-auto"><input id="paper-auto" type="checkbox" /> 页面自动检查（60 分钟）</label>
+              </div>
+              <div class="paper-toolbar paper-observer-controls">
+                <label for="paper-watch-minutes">后台间隔（分钟）</label>
+                <input id="paper-watch-minutes" type="number" min="1" max="1440" step="1" value="30" />
+                <button id="paper-watch-start" class="secondary-button" type="button" disabled>开启后台观察</button>
+                <button id="paper-watch-stop" class="secondary-button" type="button" disabled>停止后台观察</button>
+                <span id="paper-watch-status" role="status">尚未读取后台配置</span>
               </div>
               <div class="paper-metrics">
                 <div><span>模拟净值（元）</span><strong id="paper-equity">--</strong><small id="paper-date">--</small></div>
@@ -1201,9 +1392,13 @@
     </div>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
-    <script src="/app.js?v=20260729-release-gate"></script>
+    <script src="/app.js?v=20261030-insight"></script>
+    <script src="/insight.js?v=20261030-insight"></script>
     <script src="/client.js"></script>
     <script src="/trade.js"></script>
     <script src="/automation.js"></script>
+    <script src="/experiments.js"></script>
+    <script src="/paper.js"></script>
+    <script src="/workbench.js"></script>
   </body>
 </html>

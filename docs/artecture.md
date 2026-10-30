@@ -2,7 +2,96 @@
 
 下列结构列出项目的源码、配置、脚本、测试及文档。运行时数据单独说明，不展开版本控制元数据、缓存和本地环境文件。
 
-当前网页开放总览、行情中心、买入卖出、自动化交易和系统设置，加载 `app.js`、`client.js`、`trade.js` 与 `automation.js`。买卖栏目仅核对草稿并打开客户端供手动操作；自动化栏目保存实盘规则草案并检查接入缺口，尚无执行器，后端始终阻断实盘启动。研究、账本、实验和前向模拟引擎及存档保留；对应旧页面不参与导航，实验与前向脚本不再自动加载。
+当前网页开放总览、行情中心、研究工作台、买入卖出、自动化交易和系统设置。研究分区连接数据与版本、组合实验、单股验证、单股回测和前向模拟，加载 `experiments.js`、`paper.js` 与 `workbench.js`；手工账本页面仍不参与导航。买卖栏目仅核对草稿并打开客户端供手动操作；自动化栏目保存实盘规则草案并检查接入缺口，尚无执行器，后端始终阻断实盘启动。
+
+目标功能、研究与交易链路、优先级及阶段验收见 [成熟量化软件功能规划](quantitative-software-functions.md)。该规划不表示对应功能已经实现。
+
+## 研究链路与模块边界
+
+```text
+浏览器：研究工作台 / 单股验证 / 回测 / 组合实验 / 前向模拟
+  |
+  +-- api/workbench.py：同源、本机 Host、令牌校验，20 MB 请求上限
+  |      |
+  |      +-- research/workbench.py：数据登记、版本冻结、最多 10 个任务、单执行者
+  |      |      +-- storage/research_repository.py --> SQLite：快照目录、策略、任务
+  |      |      +-- research/capture.py --> 未复权日线 / 历史成员清单
+  |      |      +-- research/dataset.py / audit.py --> 冻结快照 / 体检
+  |      |      +-- strategy.py / engine.py / execution.py --> 组合历史模拟
+  |      |      +-- experiment.py --> 滚动选参 / 样本外 / 最终留出 / 成本压力
+  |      |      +-- archive.py --> 完整性校验 / 摘要缓存 / 实验档案
+  |      |      +-- paper.create_session --> 最终冻结参数 / 来源实验 / 独立模拟资金
+  |      |
+  |      +-- research/observers.py：持久启用配置 / 重启核验 / 最多 3 个后台观察器
+  |             +-- paper.watch_session --> 收盘推进 / 日历检查 / 运行心跳
+  |             +-- session_store.py --> 原子存档 / 版本链 / 暂停与显式恢复
+  |
+  +-- api/research.py --> 现有单股样本外验证与成本回测
+  +-- api/experiments.py / api/paper.py --> 保留独立实验及模拟接口
+
+研究输入、任务、版本、报告、前向会话之间保留编号及指纹关联。
+此链路没有券商适配器，不读取真实账户，也不创建真实订单。
+```
+
+`research/workbench.py` 负责编排，不重写策略或模拟引擎；SQLite 迁移 5 登记研究元数据、不可覆盖的策略版本和任务，迁移 6 保存后台观察配置；完整行情快照及实验报告仍用文件归档。队列由项目目录文件锁保护，后台观察协调器及各会话另有独立锁。任务失败不删除，进程中断的运行任务不自动重跑；后台观察保存显式授权，但代码/依赖变化、会话暂停或损坏时阻断恢复。文件版本链不迁移进关系表，不丢失原有恢复语义。
+
+研究与模拟的同源本机 Host 校验允许 Colima 端口转发，不要求容器内监听为回环地址；宿主机必须保持回环地址绑定，当前未提供远程用户鉴权，不能仅依靠 Host 和令牌将服务公开到网络。此调整不改变同花顺桥对监听和客户端来源的严格本机限制。所有研究写操作仍须 JSON 类型及操作令牌。源码、Python 与 scikit-learn 版本共同进入运行指纹，不能在源文件变更后沿用旧进程发布新研究。
+
+## 单股分析与榜单决策链路
+
+```text
+公开日线（腾讯前复权）           沪深300 日线（新浪）
+      |                                 |
+      v                                 v
+indicators.py / patterns.py       regime.py --15 分钟缓存--> MarketRegime
+ml_model.py（九种算法）                 |      趋势 上行/震荡/下行 · 波动 高/中/低
+fund_flow.py（按日线截止日对齐）        |      RISK_ON / NEUTRAL / HIGH_VOL / RISK_OFF
+divergence.py                           |      仓位上限 100% / 70% / 50% / 35%，评分 +3 / 0 / -3 / -6
+      |                                 |
+      +------------> advisor.generate_advice(..., regime) <------+
+                        |  _ScoreLedger 记录：模型基准、资金流、背驰、MACD、
+                        |  形态、年线位置、市场环境、模型门禁封顶
+                        v
+                 Advice(score, action, contributions[])
+                        |
+                        v
+             insight.enrich_advice(advice, bars, regime)
+                        |  置信度 = 样本充足度(40) + 判别力(35，按 Wilson 区间宽度折减) + 信号一致性(25)
+                        |  关键价位 = 支撑/阻力/ATR(14)/止损/盈亏比
+                        |  仓位计划 = 单笔 1% 资金风险 ÷ 止损距离，单票 ≤25%，再乘环境上限
+                        |  相对强弱 = 个股 5/20 日收益 − 沪深300
+                        v
+        /api/advise ──> advice.contributions + advice.insight + regime
+        market_scanner ──> ScanResult(drivers, confidence, stop, position, …) + snapshot.regime / action_counts / score_summary
+        /api/market-regime ──> 总览市场环境面板
+```
+
+市场环境由 Web 层（单股分析、扫描启动）预先读取并缓存，`build_advice` 只读取缓存、不主动联网；缓存缺失时评分不含环境调整并在界面标明。所有洞察只用于解释和仓位控制，不产生订单，也不改变研究链路的实验与模拟。
+
+## 启动与组件关系
+
+```text
+macOS: ./start.sh
+  |
+  +-- .env.example --首次复制、不覆盖--> .env --字面量读取--> 启动参数
+  +-- Homebrew --> 缺少时安装 Colima / Docker CLI / Compose CLI / Buildx
+  |
+  +-- 独立 Colima 实例（默认 quantitative-system）
+        |
+        +-- Docker Engine <-- 项目限定的 Docker context <-- Compose
+              |
+              +-- Dockerfile --> Python + scikit-learn 应用镜像
+              |                    |
+              |                    +-- 数据库迁移 --> Web / API / 业务模块
+              |                                          |
+              +-- quant-data 持久卷 <-- SQLite / 行情归档 / 模拟存档
+              +-- 容器健康检查 --> API / SQLite 可用后报告启动成功
+
+宿主机浏览器 --> 127.0.0.1:8000 --> Colima 端口转发 --> Web
+宿主机同花顺 <-- 仅原生 Python 启动时可用的 macOS 只读桥
+```
+
+一键启动不安装 Docker Desktop，不修改全局 Docker context，不新增中间件，不启动实盘交易。复用现有 Compose 服务、数据库迁移和健康检查。镜像与 pip 备用源只读取用户显式配置，不改动全局镜像配置；Colima 和 Homebrew 的下载失败保留错误退出。停止项目保留卷和虚拟机；删除虚拟机之前需备份卷数据。
 
 ## 项目文件
 
@@ -11,24 +100,29 @@ quantitative-system/
 ├── AGENTS.md                        # 开发协作规范
 ├── README.md                        # 项目定位、快速启动、当前能力与使用边界
 ├── pyproject.toml                   # Python 项目元信息、依赖与应用入口
+├── start.sh                         # .env 首次复制、工具安装、Colima 启动、镜像回退、Compose 健康启动及状态/日志/停止
 ├── Dockerfile                       # 容器镜像构建、运行用户与健康检查
 ├── docker-compose.yml               # 容器服务、端口、环境变量与数据卷配置
 ├── .dockerignore                    # 容器构建时排除的文件
 ├── .gitignore                       # Git 忽略的数据、缓存和本地配置
-├── .env.example                     # 容器服务监听地址和端口的配置示例
+├── .env.example                     # 一键启动配置：监听、Colima 资源、安装开关、等待时间及可信备用源
 ├── config/                          # 配置示例
 │   ├── research.example.json        # 组合策略、模拟执行与研究验收参数
 │   ├── runtime.example.env          # 行情请求、限速、重试与扫描参数
 │   └── stock_pool.example.txt       # 股票池代码示例
-├── doc/                             # 项目结构说明
-│   └── artecture.md                 # 本文档：目录结构及文件职责
+├── docs/                            # 项目结构说明
+│   ├── artecture.md                 # 本文档：目录结构及文件职责
+│   └── quantitative-software-functions.md # 成熟量化软件目标功能、现状差距和分阶段验收
 ├── scripts/                         # 启动与验收脚本
+│   ├── check_startup.cjs            # 隔离验证配置复制、依赖安装、镜像回退、实例保护及启动失败，不操作真实容器
+│   ├── check_research_flow.py        # 临时数据库与本机 HTTP 验证研究闭环、损坏、失败、重启及观察控制，无测试类
+│   ├── check_workbench_ui.cjs        # 桌面/手机真实页面验证数据登记、参数版本、后台实验、比较及未保存输入
 │   ├── quant                       # 优先使用项目虚拟环境，分派命令行与 Web 服务
 │   ├── quant.cmd                    # 同一入口的 Windows 批处理版本，供 PowerShell 与 cmd 使用
 │   ├── docker-entrypoint.sh         # 容器启动前初始化数据库，再启动 Web 服务
 │   ├── benchmark_market_scan.py    # 固定合成I/O场景比较4/8并发与重复扫描缓存，不代表实际市场耗时
-│   ├── check_research_ui.cjs        # 旧组合实验页面验收脚本，界面入口已停用，不属于当前五页验收
-│   ├── check_forward_ui.cjs         # 旧前向模拟页面验收脚本，界面入口已停用，后端测试仍保留
+│   ├── check_research_ui.cjs        # 组合实验报告、导出、重载、桌面手机布局和净值像素验收
+│   ├── check_forward_ui.cjs         # 前向模拟生命周期、版本冲突、恢复、证据展示和净值像素验收
 │   ├── check_client_browser.cjs     # 隔离浏览器验证总览只读快照、过期与断网、自选持仓联动及桌面手机布局
 │   ├── check_client_risk_ui.cjs     # 自动结构分析、公开行情授权、历史风险轮询、雷达像素及桌面手机回归
 │   ├── check_simple_workbench.cjs  # 五页导航、逐帧Top10、九算法切换与旧响应隔离、故障及桌面手机验收
@@ -63,17 +157,22 @@ quantitative-system/
 │   │   ├── evaluation.py            # 时间顺序验证、阈值选择、样本外指标与研究门禁
 │   │   ├── divergence.py            # 价格、MACD、量能和资金流的背驰分析
 │   │   ├── fund_flow.py             # 资金流信号、评分调整与解释
-│   │   ├── advisor.py               # 汇总指标和模型，生成买入观察评分、证据与风险提示
+│   │   ├── regime.py                # 沪深300 收盘日线推导市场环境（趋势/波动/仓位上限/评分调整），15 分钟缓存，失败不伪造
+│   │   ├── advisor.py               # 汇总指标和模型，逐项记录加减分（评分归因）、市场环境调整与模型门禁，生成评分、证据与风险提示
+│   │   ├── insight.py               # 在不改评分的前提下补充置信度（样本/判别力/一致性 + Wilson 区间）、ATR 关键价位、止损、仓位计划与相对大盘强弱
 │   │   ├── sell_advisor.py          # 逐股决策、成本提醒价、仓位、闭市信号、缺失原因与可卖数量的持仓建议
 │   │   ├── scanner.py               # 股票池扫描、入场候选筛选与循环扫描
-│   │   ├── market_scanner.py        # 四类候选池、过滤后配额、即时切换、有界线程、Top10、风险摘要及完整详情、故障待重试计数
-│   │   └── service.py               # 串联行情读取、买入分析与持仓风险分析
+│   │   ├── market_scanner.py        # 四类候选池、过滤后配额、即时切换、有界线程、Top10、风险摘要及完整详情、故障待重试计数、结论分布与环境快照
+│   │   └── service.py               # 串联行情读取、资金流日期对齐、买入分析、环境注入与洞察补充，以及持仓风险分析
 │   ├── backtest/                   # 单股策略回测
 │   │   ├── __init__.py              # 回测包标识
 │   │   ├── engine.py                # 历史信号、模拟成交、费用、交易记录与净值指标
 │   │   └── formatter.py             # 单股回测结果的文本与 JSON 输出
 │   ├── research/                   # 多证券组合研究与模拟执行
 │   │   ├── __init__.py              # 组合研究包标识
+│   │   ├── workbench.py             # 快照与版本登记、持久任务编排、报告比较及实验到前向的来源关联
+│   │   ├── archive.py               # 实验读取、完整性校验与按文件签名失效的有界摘要缓存
+│   │   ├── observers.py             # 持久后台观察配置恢复、运行互斥、停止及错误记录
 │   │   ├── config.py                # 策略、模拟执行与验收配置的定义和校验
 │   │   ├── dataset.py               # 历史行情及证券池快照、可选声明日历、可见时点、数据指纹与合成样本
 │   │   ├── capture.py               # 新浪未复权采集、历史成员与日历导入、采集窗口变化及冻结历史校验
@@ -98,25 +197,29 @@ quantitative-system/
 │   │   ├── migrations.py            # 数据表定义、版本迁移与幂等初始化
 │   │   ├── models.py                # 证券、日线、组合、交易、持仓与净值记录对象
 │   │   ├── market_repository.py      # 证券主数据和标准化日线的校验、读取与保存
-│   │   └── portfolio_repository.py   # 组合、交易流水、持仓和净值的数据库读写
+│   │   ├── portfolio_repository.py   # 组合、交易流水、持仓和净值的数据库读写
+│   │   └── research_repository.py    # 研究数据目录、不可覆盖策略版本、任务状态及后台观察配置
 │   ├── api/                        # Web 请求校验与业务响应组装
 │   │   ├── __init__.py              # 接口包标识
 │   │   ├── portfolio.py             # 组合、交易、行情刷新、仪表盘与风险响应
 │   │   ├── research.py              # 单股模型验证与回测请求处理
 │   │   ├── experiments.py           # 组合实验请求、历史报告读取与归档完整性校验
-│   │   └── paper.py                 # 本机前向创建、追加行情、运行控制与预期版本校验、完整只读视图
+│   │   ├── paper.py                 # 本机前向创建、追加行情、运行控制与预期版本校验、完整只读视图
+│   │   └── workbench.py             # 研究同源及令牌校验、数据/版本/任务/比较/后台观察接口
 │   ├── output/                     # 分析结果格式化
 │   │   ├── __init__.py              # 输出包标识
 │   │   └── formatter.py             # 买入观察和卖出风险结果的文本与 JSON 输出
 │   └── web_static/                 # 原生 Web 前端
-│       ├── index.html              # 总览/行情/买卖/自动化/设置五页及官方客户端下载；旧模块隐藏且不可交互
-│       ├── styles.css              # 页面样式、布局与响应式适配
-│       ├── app.js                  # 五页导航、候选榜单及行内折叠详情、持仓卖出建议、图表、失败和过期状态；旧页面函数不再初始化
-│       ├── experiments.js          # 保留的旧实验与共享图表交互，不再由当前网页加载
+│       ├── index.html              # 六个主分区及五个研究子页；手工账本隐藏且不可交互
+│       ├── styles.css              # 设计令牌（A 股红涨绿跌、墨蓝侧栏）、页面样式、布局与响应式适配，末尾为 2026-10 刷新层
+│       ├── app.js                  # 主导航与研究子页、单股验证回测、榜单详情、持仓建议及图表（K 线红涨绿跌）
+│       ├── insight.js              # 市场环境面板与迷你走势、榜单结论分布、评分归因条、置信度、交易计划与相对强弱渲染
+│       ├── experiments.js          # 独立组合实验、报告与共享图表、来源版本及前向入口
 │       ├── client.js               # 设置页连接与权限、可见页自动同步、风险/建议轮询及过期阻断
 │       ├── trade.js                # 买卖表单、草稿核对与失效、逐字段复制及手动客户端衔接，不提交交易
 │       ├── automation.js           # 实盘配置表单、接入检查与未保存输入保护，启动按钮不可用
-│       └── paper.js                # 保留的旧前向模拟交互，不再由当前网页加载
+│       ├── paper.js                # 前向模拟创建、推进、暂停恢复、证据报告及来源实验
+│       └── workbench.js            # 数据导入采集、数字参数配置、版本保存、异步任务、实验比较及后台观察控制
 └── tests/                          # 自动化测试
     ├── test_advisor.py              # 指标、模型、形态、资金流、背驰及分析结果测试
     ├── test_api.py                  # 组合与单股研究接口、输入校验和数据安全测试
@@ -151,8 +254,12 @@ quantitative-system/
 
 ```text
 data/
+├── research/
+│   ├── datasets/<sha256>.json       # 内容寻址的完整研究快照；读取时重验指纹，不覆盖损坏快照
+│   ├── .worker.lock                # 单个持久研究队列执行者锁
+│   └── .observers.lock             # 后台观察配置的协调进程锁；每会话仍由 .watch.lock 保护
 ├── app/
-│   ├── quantitative_system.db      # 证券、日线、组合、流水、持仓和净值数据库
+│   ├── quantitative_system.db      # 行情与账本，以及 research_datasets/strategies/jobs/observers 元数据
 │   ├── live_automation.json         # 用户保存的实盘规则草案及版本；不含凭据、运行状态或交易授权
 │   └── .live-plan.lock              # 实盘规则草案写入互斥锁
 ├── raw/

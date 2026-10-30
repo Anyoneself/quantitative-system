@@ -9,4 +9,5 @@ data
 config/runtime.env
 .env
 doc
+docs
 tests

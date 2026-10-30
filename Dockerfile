@@ -1,4 +1,8 @@
-FROM python:3.11-slim
+ARG PYTHON_IMAGE=python:3.11-slim
+FROM ${PYTHON_IMAGE}
+
+ARG PIP_INDEX_URL=https://pypi.org/simple
+ARG PIP_FALLBACK_INDEX_URL=
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -18,7 +22,9 @@ COPY --chown=quant:quant config ./config
 COPY --chown=quant:quant scripts ./scripts
 COPY --chown=quant:quant src ./src
 
-RUN pip install --no-cache-dir . \
+RUN (pip install --no-cache-dir --index-url "$PIP_INDEX_URL" . \
+    || { [ -n "$PIP_FALLBACK_INDEX_URL" ] \
+        && pip install --no-cache-dir --index-url "$PIP_FALLBACK_INDEX_URL" .; }) \
     && chmod +x /app/scripts/quant /app/scripts/docker-entrypoint.sh
 
 USER quant

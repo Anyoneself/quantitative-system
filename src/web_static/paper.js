@@ -158,6 +158,10 @@ async function runPaperAction(action) {
 }
 
 function renderPaperSession(session) {
+  setText("#paper-provenance", session.provenance
+    ? `来源实验 ${session.provenance.run_id} · 原研究${session.provenance.research_status === "PASSED_RESEARCH_CHECKS" ? "检查通过" : "存在未通过项"} · 最终参数冻结 · 实盘禁用`
+    : "独立前向模拟 · 未关联历史实验 · 实盘禁用");
+  if (typeof loadPaperObserver === "function") loadPaperObserver(session.session_id);
   paperSession = session;
   paperSelectedId = session.session_id;
   paperRecoveryAvailable = false;

@@ -1,4 +1,4 @@
-const { chromium } = require("playwright");
+const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -21,7 +21,8 @@ async function main() {
       page.on("pageerror", (error) => errors.push(error.message));
       await page.goto(url);
       if (viewport.width < 720) await page.locator("#menu-button").click();
-      await page.locator('.nav-item[data-page="experiments"]').click();
+      await page.locator('.nav-item[data-page="workbench"]').click();
+      await page.locator('#workbench-page .research-tabs a[href="#experiments"]').click();
       await page.locator("#experiment-submit").click();
       await page.locator("#experiment-result").waitFor({ state: "visible", timeout: 60000 });
       assert.match(await page.locator("#experiment-mode").innerText(), /合成演示.*实盘禁用/);
@@ -58,8 +59,7 @@ async function main() {
       assert.match(download.suggestedFilename(), /\.json$/);
       const selected = await page.locator("#experiment-history").inputValue();
       await page.reload();
-      if (viewport.width < 720) await page.locator("#menu-button").click();
-      await page.locator('.nav-item[data-page="experiments"]').click();
+      await page.locator('#experiments-page .research-tabs a[href="#experiments"]').click();
       await page.locator(`#experiment-history option[value="${selected}"]`).waitFor({ state: "attached" });
       await page.locator("#experiment-history").selectOption(selected);
       await page.locator("#experiment-result").waitFor({ state: "visible" });

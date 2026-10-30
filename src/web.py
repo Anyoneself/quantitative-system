@@ -8,6 +8,7 @@ from dataclasses import asdict
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+from threading import Lock
 
 from api.portfolio import (
     build_create_portfolio_response,
@@ -20,11 +21,15 @@ from api.portfolio import (
 from api.research import build_backtest_response, build_evaluation_response
 from api.experiments import build_experiment_response, list_experiments, load_experiment
 from api.paper import build_paper_response
+from api.workbench import validate_research_request, workbench_response
+from research.workbench import ResearchWorkbench
 from research.paper import list_sessions, get_session_view
 from analysis.ml_model import ALGORITHMS
 from analysis.market_scanner import MARKET_SCANNER
+from analysis.market_scanner import refresh_market_regime_async
 from data.industry import INDUSTRIES
 from analysis.scanner import parse_symbols, scan_top_stocks
+from analysis.regime import load_market_regime, regime_payload
 from analysis.service import analyze_stock_sell, build_advice
 from data.errors import DataRefreshError
 from data.source import fetch_bars
@@ -44,6 +49,8 @@ def main(argv: list[str] | None = None) -> int:
 
     initialize_database()
     server = _create_server(args.host, args.port)
+    server.research_workbench = ResearchWorkbench()
+    server.research_workbench.ensure_worker()
     host, port = server.server_address
     print(f"Web 服务已启动：http://{host}:{port}")
     try:
@@ -51,6 +58,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         return 0
     finally:
+        server.research_workbench.close()
         server.server_close()
     return 0
 
@@ -64,6 +72,8 @@ def _create_server(host: str, port: int) -> ThreadingHTTPServer:
         try:
             server = ThreadingHTTPServer((host, candidate_port), QuantWebHandler)
             server.desktop_bridge = TonghuashunBridge(automation_path=Path("data/app/live_automation.json"))
+            server.research_workbench = None
+            server.research_lock = Lock()
             return server
         except OSError as exc:
             if exc.errno != errno.EADDRINUSE:
@@ -101,6 +111,9 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlsplit(self.path).path
+        if path == "/api/research-workbench" or path.startswith("/api/research-workbench/"):
+            self._handle_research_workbench(mutation=True)
+            return
         if path == "/api/paper" or path.startswith("/api/paper/"):
             self._handle_paper(path, mutation=True)
             return
@@ -147,6 +160,9 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlsplit(self.path)
         path = parsed.path
+        if path == "/api/research-workbench" or path.startswith("/api/research-workbench/"):
+            self._handle_research_workbench()
+            return
         if path == "/api/paper" or path.startswith("/api/paper/"):
             self._handle_paper(path)
             return
@@ -155,6 +171,10 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
             return
         if path == "/api/health":
             self._handle_health()
+            return
+        if path == "/api/market-regime":
+            force = parse_qs(parsed.query).get("refresh", ["0"])[0] == "1"
+            self._send_json({"ok": True, "regime": regime_payload(load_market_regime(force=force))})
             return
         if path == "/api/dashboard":
             self._handle_dashboard(parse_qs(parsed.query))
@@ -181,11 +201,7 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
         try:
             if len(self.headers.get_all("Host", [])) != 1:
                 raise BridgeError("LOCAL_ONLY", "本机请求 Host 无效。")
-            validate_local_request(
-                bind_host=self.server.server_address[0], peer_host=self.client_address[0],
-                port=self.server.server_address[1], headers=self.headers,
-                mutation=mutation, token=self.server.desktop_bridge.token,
-            )
+            validate_research_request(self.headers, mutation=mutation, token=self.server.desktop_bridge.token)
             parts = path.split("/")[3:]
             if not mutation:
                 if not parts:
@@ -223,6 +239,41 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
             self._send_json({"ok": False, "error": str(exc)}, status=409)
         except OSError:
             self._send_json({"ok": False, "error": "模拟账本读取或存储失败。"}, status=503)
+
+    def _handle_research_workbench(self, *, mutation: bool = False) -> None:
+        try:
+            validate_research_request(self.headers, mutation=mutation, token=self.server.desktop_bridge.token)
+            parsed = urlsplit(self.path)
+            parts = parsed.path.split("/")[3:]
+            payload = None
+            if mutation:
+                self.connection.settimeout(30)
+                lengths = self.headers.get_all("Content-Length", [])
+                if (len(lengths) != 1 or not lengths[0].isdigit()
+                        or self.headers.get("Transfer-Encoding")):
+                    self.close_connection = True
+                    raise ValueError("研究请求体无效。")
+                payload = self._read_json(max_size=20_000_000)
+            with self.server.research_lock:
+                if self.server.research_workbench is None:
+                    self.server.research_workbench = ResearchWorkbench()
+                service = self.server.research_workbench
+            response = workbench_response(service, parts, payload=payload, query=parse_qs(parsed.query))
+            if not mutation and not parts:
+                response["request_token"] = self.server.desktop_bridge.token
+            self._send_json(response, status=202 if mutation and parts == ["jobs"] else 200)
+        except BridgeError as exc:
+            self.close_connection = True
+            self._send_json({"ok": False, "error": str(exc)}, status=403)
+        except LookupError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=404)
+        except (ValueError, TypeError, TimeoutError) as exc:
+            self.close_connection = True
+            self._send_json({"ok": False, "error": str(exc)}, status=422)
+        except RuntimeError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=409)
+        except (OSError, sqlite3.Error):
+            self._send_json({"ok": False, "error": "研究存储不可用，请检查磁盘及数据库，未发送任何实盘委托。"}, status=503)
 
     def _handle_client_bridge(self, action: str | None = None) -> None:
         from desktop.trading import TradeInputError
@@ -289,12 +340,14 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
                 return
 
             bars = fetch_bars(symbol)
+            regime = load_market_regime()
             advice = build_advice(symbol, bars, algorithm)
             chart_bars = bars[-90:]
             self._send_json(
                 {
                     "ok": True,
                     "advice": advice_to_dict(advice),
+                    "regime": regime_payload(regime),
                     "chart": _chart_payload(chart_bars),
                     "fund_flow": asdict(advice.fund_flow) if advice.fund_flow else None,
                     "divergence": asdict(advice.divergence) if advice.divergence else None,
@@ -377,6 +430,7 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
             if algorithm not in ALGORITHMS:
                 self._send_json({"ok": False, "error": "机器学习算法不支持。"}, status=400)
                 return
+            refresh_market_regime_async()
             MARKET_SCANNER.start(algorithm, top_n, pool=payload.get("pool", "gainers"))
             INDUSTRIES.refresh(MARKET_SCANNER.refresh_industries)
             self._send_json({"ok": True, "snapshot": asdict(MARKET_SCANNER.snapshot())})
@@ -564,12 +618,12 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
             if not self._send_event(snapshot):
                 return
 
-    def _read_json(self) -> dict:
+    def _read_json(self, max_size: int = 1_048_576) -> dict:
         try:
             content_length = int(self.headers.get("Content-Length", "0"))
         except ValueError as exc:
             raise json.JSONDecodeError("Content-Length 格式不正确", "", 0) from exc
-        if content_length <= 0 or content_length > 1_048_576:
+        if content_length <= 0 or content_length > max_size:
             raise json.JSONDecodeError("请求体为空或过大", "", 0)
         raw_body = self.rfile.read(content_length)
         try:

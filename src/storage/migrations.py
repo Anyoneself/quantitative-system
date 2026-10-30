@@ -137,6 +137,60 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
             """,
         ),
     ),
+    (
+        5,
+        (
+            """
+            CREATE TABLE research_datasets (
+                id TEXT PRIMARY KEY,
+                metadata TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE research_strategies (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                version INTEGER NOT NULL CHECK (version > 0),
+                fingerprint TEXT NOT NULL UNIQUE,
+                payload TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE (name, version)
+            )
+            """,
+            """
+            CREATE TABLE research_jobs (
+                id TEXT PRIMARY KEY,
+                request_id TEXT NOT NULL UNIQUE,
+                kind TEXT NOT NULL CHECK (kind IN ('capture', 'experiment', 'paper')),
+                status TEXT NOT NULL CHECK (
+                    status IN ('QUEUED', 'RUNNING', 'SUCCEEDED', 'FAILED', 'INTERRUPTED', 'CANCELLED')
+                ),
+                payload TEXT NOT NULL,
+                result TEXT,
+                error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX research_jobs_status_idx ON research_jobs(status, created_at)",
+        ),
+    ),
+    (
+        6,
+        (
+            """
+            CREATE TABLE research_observers (
+                session_id TEXT PRIMARY KEY,
+                enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+                interval_seconds INTEGER NOT NULL CHECK (interval_seconds BETWEEN 60 AND 86400),
+                code_hash TEXT NOT NULL,
+                error TEXT,
+                updated_at TEXT NOT NULL
+            )
+            """,
+        ),
+    ),
 )
 
 

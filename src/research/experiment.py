@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import random
+import platform
+from importlib.metadata import PackageNotFoundError, version
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -190,15 +192,27 @@ def save_experiment(report: dict, dataset: ResearchDataset, root: str | Path = "
     if sha256(snapshot.encode()).hexdigest() != report["data_hash"]:
         raise ValueError("报告数据指纹与待存档快照不一致。")
     payload = {**report, "run_id": run_id, "created_at": datetime.now(timezone.utc).isoformat(),
-               "code_hash": _code_hash()}
-    prior_uses = 0
+               "code_hash": _code_hash(),
+               "environment": {**_runtime_environment(),
+                               "bootstrap_seed": 230923, "demo_seed": 20260923}}
+    prior_uses, unreadable_prior_reports = 0, 0
     for previous_path in root.glob("*/report.json"):
         if previous_path.parent.name.startswith("."):
             continue
-        previous = json.loads(previous_path.read_text(encoding="utf-8"))
+        try:
+            previous = json.loads(previous_path.read_text(encoding="utf-8"))
+            if not isinstance(previous, dict):
+                raise ValueError("实验报告必须为对象。")
+        except (ValueError, OSError):
+            unreadable_prior_reports += 1
+            continue
         if previous.get("data_hash") == report["data_hash"]:
             prior_uses += 1
     payload["prior_reports_for_same_data"] = prior_uses
+    payload["unreadable_prior_reports"] = unreadable_prior_reports
+    if unreadable_prior_reports:
+        payload["limitations"] = [*payload["limitations"],
+                                 f"另有 {unreadable_prior_reports} 份旧实验不可读取，重复试验统计可能不完整，需核对归档。"]
     if prior_uses:
         payload["limitations"] = [*payload["limitations"],
                                  f"本数据快照已有 {prior_uses} 份实验报告；再次查看或调参后不能声称留出期仍未被使用。"]
@@ -219,7 +233,16 @@ def _code_hash() -> str:
     for path in sorted(source.rglob("*.py")):
         hasher.update(path.relative_to(source).as_posix().encode())
         hasher.update(path.read_bytes())
+    hasher.update(canonical_json(_runtime_environment()).encode())
     return hasher.hexdigest()
+
+
+def _runtime_environment() -> dict:
+    try:
+        sklearn_version = version("scikit-learn")
+    except PackageNotFoundError:
+        sklearn_version = None
+    return {"python": platform.python_version(), "scikit_learn": sklearn_version}
 
 
 def _research_checks(base, stress, benchmark, confidence, folds, simulation, validation) -> list[dict]:
