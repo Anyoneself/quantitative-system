@@ -5,26 +5,7 @@ let workbenchComparison = new Set();
 const workbenchPendingRequests = new Map();
 const workbenchEndpoint = "/api/research-workbench";
 
-const researchRoutes = [
-  ["workbench", "数据与版本"], ["experiments", "组合实验"],
-  ["research", "单股验证"], ["backtest", "单股回测"], ["paper", "前向模拟"],
-];
-document.querySelectorAll(".research-route").forEach(section => {
-  const tabs = document.createElement("nav");
-  tabs.className = "research-tabs";
-  tabs.setAttribute("aria-label", "研究分区");
-  researchRoutes.forEach(([route, title]) => {
-    const link = document.createElement("a");
-    link.href = `#${route}`;
-    link.textContent = title;
-    if (window.location.hash === `#${route}`) {
-      link.classList.add("active");
-      link.setAttribute("aria-current", "page");
-    }
-    tabs.append(link);
-  });
-  section.querySelector(".page-heading").after(tabs);
-});
+// 研究子页由左侧导航切换，不再在页内注入横向标签。
 for (const selector of ["#evaluation-algorithm", "#backtest-algorithm"]) {
   document.querySelector(selector).replaceChildren(
     ...[...document.querySelector("#algorithm").options].map(option => option.cloneNode(true)),

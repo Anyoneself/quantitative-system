@@ -42,7 +42,9 @@ function renderRegimeHero(regime) {
     ["#regime-return-20d", "#regime-return-60d", "#regime-volatility", "#regime-drawdown", "#regime-exposure", "#regime-adjustment"]
       .forEach((selector) => setText(selector, "--"));
     document.querySelector("#regime-guidance").replaceChildren();
+    document.querySelector("#regime-checklist")?.replaceChildren();
     clearCanvas(document.querySelector("#regime-sparkline"));
+    if (typeof renderSidebarRegime === "function") renderSidebarRegime(regime);
     return;
   }
   badge.textContent = `${regime.trend}市 · ${regime.label}`;
@@ -68,7 +70,37 @@ function renderRegimeHero(regime) {
     li.textContent = text;
     guidance.append(li);
   });
+  renderRegimeChecklist(regime);
+  document.querySelectorAll(".regime-rules-table tr[data-code]").forEach((row) => {
+    row.classList.toggle("is-current", row.dataset.code === regime.code);
+  });
   requestAnimationFrame(() => drawSparkline(document.querySelector("#regime-sparkline"), regime));
+  if (typeof renderSidebarRegime === "function") renderSidebarRegime(regime);
+}
+
+function renderRegimeChecklist(regime) {
+  const list = document.querySelector("#regime-checklist");
+  if (!list) return;
+  list.replaceChildren();
+  const items = [
+    ["收盘高于 20 日线", regime.close > regime.ma20, `${formatNumber(regime.close)} vs ${formatNumber(regime.ma20)}`],
+    ["收盘高于 60 日线", regime.close > regime.ma60, `${formatNumber(regime.close)} vs ${formatNumber(regime.ma60)}`],
+    ["20 日线向上", Boolean(regime.ma20_rising), regime.ma20_rising ? "较 5 日前抬升" : "较 5 日前回落"],
+    ["收盘高于年线", regime.ma250 > 0 && regime.close > regime.ma250, regime.ma250 > 0 ? `${formatNumber(regime.close)} vs ${formatNumber(regime.ma250)}` : "年线样本不足"],
+    ["波动未进入高位", regime.volatility_level !== "高", `20 日年化 ${formatPercent(regime.volatility_20d)}`],
+  ];
+  items.forEach(([label, passed, note]) => {
+    const li = document.createElement("li");
+    li.dataset.passed = String(passed);
+    const mark = document.createElement("i");
+    mark.setAttribute("aria-hidden", "true");
+    const text = document.createElement("span");
+    text.textContent = label;
+    const small = document.createElement("small");
+    small.textContent = note;
+    li.append(mark, text, small);
+    list.append(li);
+  });
 }
 
 function drawSparkline(canvas, regime) {
@@ -163,6 +195,7 @@ function renderScanContext(snapshot) {
   });
   if (total) distribution.append(bar, legend);
   context.classList.remove("hidden");
+  if (typeof renderSidebarScan === "function") renderSidebarScan(snapshot, counts, total);
 }
 
 function scanRowDriversText(item) {

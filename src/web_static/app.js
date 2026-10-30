@@ -9,14 +9,11 @@ const targetProfitRateInput = document.querySelector("#target-profit-rate");
 const scanAlgorithmInput = document.querySelector("#scan-algorithm");
 const button = document.querySelector("#submit-button");
 const scanAutoButton = document.querySelector("#scan-auto-button");
-const singleTab = document.querySelector("#single-tab");
-const scanTab = document.querySelector("#scan-tab");
 const emptyState = document.querySelector("#empty-state");
 const loadingState = document.querySelector("#loading-state");
 const errorState = document.querySelector("#error-state");
 const adviceView = document.querySelector("#advice-view");
 const scanView = document.querySelector("#scan-view");
-const globalSymbolInput = document.querySelector("#global-symbol");
 const toast = document.querySelector("#toast");
 const evaluationForm = document.querySelector("#evaluation-form");
 const backtestForm = document.querySelector("#backtest-form");
@@ -102,21 +99,6 @@ function setupNavigation() {
   document.querySelector("#mobile-close").addEventListener("click", closeSidebar);
   document.querySelector("#sidebar-backdrop").addEventListener("click", closeSidebar);
 
-  document.querySelector("#global-search").addEventListener("submit", (event) => {
-    event.preventDefault();
-    const symbol = globalSymbolInput.value.trim();
-    if (!isValidSymbol(symbol)) {
-      showToast("请输入 6 位股票代码。");
-      globalSymbolInput.focus();
-      return;
-    }
-    symbolInput.value = symbol;
-    costPriceInput.value = "";
-    quantityInput.value = "";
-    navigateTo("market", "single");
-    setMode("single");
-    form.requestSubmit();
-  });
 
   document.querySelector("#refresh-button").addEventListener("click", () => {
     if (["workbench", "research", "backtest", "experiments", "paper"].includes(currentPage)) {
@@ -134,7 +116,7 @@ function setupNavigation() {
       return;
     }
     if (currentMarketMode === "scan") {
-      startMarketScan();
+      startMarketScan(undefined, true);
       return;
     }
     showToast("请输入股票代码并重新分析，以刷新最新公开行情。");
@@ -164,8 +146,6 @@ function setupDashboard() {
 }
 
 function setupMarketActions() {
-  singleTab.addEventListener("click", () => setMode("single"));
-  scanTab.addEventListener("click", () => setMode("scan"));
   algorithmInput.addEventListener("change", () => {
     cancelSingleAnalysis();
     setState("empty");
@@ -255,7 +235,7 @@ function setupMarketActions() {
 
   scanForm.addEventListener("submit", async (event) => {
     event.preventDefault();
-    await startMarketScan();
+    await startMarketScan(undefined, true);
   });
 
   scanAutoButton.addEventListener("click", async () => {
@@ -299,12 +279,7 @@ function navigateTo(page, mode = "scan") {
     requestAnimationFrame(drawExperimentChart);
   }
   if (targetPage === "paper" && typeof loadPaperSessions === "function") loadPaperSessions(paperSelectedId || null);
-  document.querySelectorAll(".research-tabs a").forEach(node => {
-    const active = node.getAttribute("href") === `#${targetPage}`;
-    node.classList.toggle("active", active);
-    if (active) node.setAttribute("aria-current", "page");
-    else node.removeAttribute("aria-current");
-  });
+  if (typeof syncSidebar === "function") syncSidebar(targetPage, targetPage === "market" ? mode : null);
 }
 
 function closeSidebar() {
@@ -1637,11 +1612,14 @@ function setMode(mode) {
   cancelSingleAnalysis();
   currentMarketMode = mode;
   const isScan = mode === "scan";
-  singleTab.classList.toggle("active", !isScan);
-  scanTab.classList.toggle("active", isScan);
+  setText("#market-mode-label", isScan ? "股票榜单" : "查看个股");
+  setText("#market-mode-subtitle", isScan
+    ? "主板股票分析 · 最近完整日线 · 每日 8:00 自动计算，当日不重复计算"
+    : "单股量价、模型、资金流与背驰分析 · 最近完整日线");
   form.classList.toggle("hidden", isScan);
   document.querySelector("#single-stock-picker").classList.toggle("hidden", isScan);
   scanForm.classList.toggle("hidden", !isScan);
+  if (typeof syncSidebar === "function") syncSidebar("market", mode);
   if (isScan) {
     setState("scan");
     refreshMarketScanStatus(true);
@@ -1803,7 +1781,7 @@ function renderFundFlow(fundFlow) {
   setText("#fund-flow-explanation", fundFlow.explanation);
 }
 
-async function startMarketScan(pool = currentMarketPool || "gainers") {
+async function startMarketScan(pool = currentMarketPool || "gainers", force = false) {
   if (marketScanStarting && pool === currentMarketPool) return;
   const focusedTab = document.activeElement?.matches("[data-market-pool]") ? document.activeElement : null;
   currentMarketPool = pool;
@@ -1831,6 +1809,7 @@ async function startMarketScan(pool = currentMarketPool || "gainers") {
         algorithm: scanAlgorithmInput.value,
         top: 10,
         pool,
+        force,
       }),
     });
     const payload = await response.json();
@@ -2036,7 +2015,9 @@ function renderMarketScan(snapshot) {
   setText("#scan-deferred", snapshot.deferred_count || 0);
   setText("#scan-refresh-status", statusText(snapshot));
   setText("#scan-meta", `${definition.label} · ${snapshot.last_started_at || "尚未开始"}`);
-  setText("#scan-live-update", `${snapshot.last_completed ? `最近处理：${snapshot.last_completed}` : "尚无已完成分析"} · 分析结果缓存复用 ${snapshot.cached_count || 0} 只`);
+  setText("#scan-live-update", snapshot.from_archive
+    ? `本结果为 ${snapshot.archived_date || "--"} 计算并保存的榜单（完成于 ${snapshot.last_finished_at || "--"}）。每个交易日 8:00 自动计算一次，当日不重复计算；点“更新候选”可立即重新计算。`
+    : `${snapshot.last_completed ? `最近处理：${snapshot.last_completed}` : "尚无已完成分析"} · 分析结果缓存复用 ${snapshot.cached_count || 0} 只`);
   const target = snapshot.universe_limit || (pool.startsWith("limit_") ? 100 : 500);
   setText("#scan-universe-status", `目标 ${target} 只 · 合格入池 ${snapshot.total_count || 0} 只 · 排名检查 ${snapshot.fetched_count || 0} 只 · 板块排除 ${snapshot.skipped_count || 0} 只 · ${snapshot.universe_source || "来源待确认"}（非同花顺客户端直读）${snapshot.universe_date ? ` · 股票池日期：${snapshot.universe_date}` : ""} · 榜单读取：${snapshot.universe_fetched_at || "尚未读取"}`);
   const shortfall = snapshot.universe_shortfall || 0;

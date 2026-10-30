@@ -74,7 +74,8 @@ async function main() {
       assert.equal(await page.locator("#experiment-paper").isDisabled(), true);
       await page.screenshot({ path: path.join(output, `report-${width}.png`), fullPage: true });
 
-      await page.locator('#experiments-page .research-tabs a[href="#workbench"]').click();
+      if (width < 720) await page.locator("#menu-button").click();
+      await page.locator('.nav-sub-item[data-target="workbench"]').click();
       await page.locator(`input[aria-label="比较实验 ${first}"]`).check();
       await page.locator(`input[aria-label="比较实验 ${second}"]`).check();
       await page.locator("#workbench-compare").click();
@@ -87,7 +88,7 @@ async function main() {
       const geometry = await page.evaluate(() => ({
         overflow: document.documentElement.scrollWidth > innerWidth,
         activePages: document.querySelectorAll("[data-page-panel].active").length,
-        tabs: document.querySelectorAll("#workbench-page .research-tabs a").length,
+        tabs: document.querySelectorAll('.nav-group[data-group="workbench"] .nav-sub-item').length,
       }));
       assert.equal(geometry.overflow, false);
       assert.equal(geometry.activePages, 1);

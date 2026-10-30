@@ -33,6 +33,7 @@ class MarketRegime:
     volatility_20d: float
     drawdown_60d: float
     trend: str
+    ma20_rising: bool
     volatility_level: str
     code: str
     label: str
@@ -116,6 +117,7 @@ def analyze_market_regime(bars, *, symbol: str = BENCHMARK_SYMBOL, name: str = B
         volatility_20d=volatility_20d,
         drawdown_60d=drawdown_60d,
         trend=trend,
+        ma20_rising=ma20_rising,
         volatility_level=volatility_level,
         code=code,
         label=label,

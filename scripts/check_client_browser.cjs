@@ -108,7 +108,11 @@ async function main() {
       assert.equal(await page.locator("#dashboard-source").isVisible(), false);
       assert.deepEqual(await page.locator("#dashboard-source option").evaluateAll(nodes => nodes.map(n => n.value)), ["client"]);
       assert.equal(await page.locator("#risk-volatility").innerText(), "--");
+      if (viewport.width < 720) await page.locator("#menu-button").click();
+      await page.locator('.nav-sub-item[data-view="analytics"]').click();
       assert.equal(await page.locator("#equity-empty").isVisible(), true);
+      if (viewport.width < 720) await page.locator("#menu-button").click();
+      await page.locator('.nav-sub-item[data-view="account"]').click();
 
       // Given 账户快照过期 When 刷新或网络断开 Then 保留历史值并提示过期，不伪装为当前状态。
       connection.snapshot.captured_at = new Date(Date.now() - 61000).toISOString();

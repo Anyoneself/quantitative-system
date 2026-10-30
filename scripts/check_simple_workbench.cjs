@@ -227,6 +227,10 @@ async function main() {
         if (width < 700) await page.locator("#menu-button").click();
         await page.locator(`.nav-item[data-page="${name}"]`).click();
       }
+      async function switchMarketMode(mode) {
+        if (width < 700) await page.locator("#menu-button").click();
+        await page.locator(`.nav-sub-item[data-mode="${mode}"]`).click();
+      }
       // Given 旧连接链接 When 打开 Then 归入设置且保留总览、行情、交易、自动化和设置。
       await page.goto(`${url}/#client`);
       await page.locator("#settings-page.active").waitFor();
@@ -303,7 +307,7 @@ async function main() {
         assert.ok((await details.innerText()).includes(text));
       }
       assert.equal(await stockRow.evaluate((row, id) => row.nextElementSibling.id === id, detailId), true);
-      assert.equal(await page.locator("#scan-tab").evaluate(node => node.classList.contains("active")), true);
+      assert.equal(await page.locator('.nav-sub-item[data-mode="scan"]').evaluate(node => node.classList.contains("active")), true);
       assert.equal(await page.locator("#advisor-form").isVisible(), false);
       assert.equal(page.url(), `${url}/#market`);
       assert.equal(calls.length, callsBeforeDetails, "展开不得触发分析或行情请求");
@@ -346,7 +350,7 @@ async function main() {
       assert.equal(await details.locator("img").count(), 0);
       await page.evaluate(state => renderMarketScan(state), scan);
 
-      await page.locator("#single-tab").click();
+      await switchMarketMode("single");
       await page.locator("#symbol").fill(result.symbol);
       await page.locator("#submit-button").click();
       await page.locator("#stock-name").filter({ hasText: "测试候选" }).waitFor();
@@ -393,7 +397,7 @@ async function main() {
       const leftAdvicePromise = new Promise(resolve => { captureDeferredAdvice = resolve; });
       await page.locator("#algorithm").selectOption("extra_trees");
       const leftAdvice = await leftAdvicePromise;
-      await page.locator("#scan-tab").click();
+      await switchMarketMode("scan");
       await leftAdvice.route.fulfill({ contentType: "application/json", body: JSON.stringify(leftAdvice.payload) });
       assert.equal(await page.locator("#scan-view").isVisible(), true);
       assert.equal(await page.locator("#advice-view").isVisible(), false);
@@ -467,10 +471,10 @@ async function main() {
       // Given 涨幅榜已有结果 When 选择跌幅池 Then 清空旧榜并允许分析中切换。
       await page.locator('#scan-results .scan-stock-row[data-symbol="600002"] button').click();
       assert.equal(await details.isVisible(), true);
-      await page.locator("#single-tab").click();
+      await switchMarketMode("single");
       deferStatus = true;
       const deferred = new Promise(resolve => { captureDeferredStatus = resolve; });
-      await page.locator("#scan-tab").click();
+      await switchMarketMode("scan");
       const { route: oldStatus, oldSnapshot } = await deferred;
       holdScan = true;
       await page.getByRole("tab", { name: "跌幅 500", exact: true }).click();
@@ -541,9 +545,9 @@ async function main() {
       failPoolNext = false;
       await page.locator("#scan-once-button").click();
       await page.locator("#scan-results").filter({ hasText: "测试候选" }).waitFor();
-      await page.locator("#single-tab").click();
+      await switchMarketMode("single");
       failStatus = true;
-      await page.locator("#scan-tab").click();
+      await switchMarketMode("scan");
       await page.locator("#scan-empty").filter({ hasText: "读取失败" }).waitFor();
       assert.equal(await page.locator("#scan-results .scan-stock-row").count(), 0);
 

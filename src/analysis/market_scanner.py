@@ -6,13 +6,14 @@ import time
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from collections import Counter
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from analysis.scanner import ScanResult
 from analysis.advisor import Advice
 from analysis.regime import cached_market_regime, load_market_regime, regime_payload
+from analysis.scan_archive import has_archive, load_latest_archive, save_archive
 from analysis.service import build_advice
 from data.errors import DataRefreshError, DataSourceUnavailable
 from data.public_sources import (
@@ -60,6 +61,8 @@ class MarketScanSnapshot:
     regime: dict | None = None
     action_counts: dict = field(default_factory=dict)
     score_summary: dict = field(default_factory=dict)
+    archived_date: str = ""
+    from_archive: bool = False
 
 
 class MarketScanner:
@@ -99,14 +102,22 @@ class MarketScanner:
         self._executor: ThreadPoolExecutor | None = None
         self._universe_executor: ThreadPoolExecutor | None = None
         self._inflight: set[Future] = set()
+        self._served: MarketScanSnapshot | None = None
+        self._archive_checked_pool = ""
+        # 仅 Web 服务进程开启每日归档；测试与命令行扫描不读写归档目录。
+        self.archive_enabled = False
 
-    def start(self, algorithm: str, top_n: int, pool: str = "gainers") -> None:
+    def start(self, algorithm: str, top_n: int, pool: str = "gainers", force: bool = True) -> None:
         if not isinstance(pool, str) or pool not in MARKET_POOLS:
             raise ValueError("候选股票池不支持。")
         top_n = max(1, min(10, top_n))
         with self._lock:
             if self._running and pool == self._pool and not self._stop_event.is_set():
                 return
+            if not force and self.archive_enabled and not self._running and self._serve_archive_locked(pool, today_only=True):
+                # 当日已计算过，直接给出归档结果，不重复计算。
+                return
+            self._served = None
             self._running = True
             self._run_id += 1
             run_id = self._run_id
@@ -150,7 +161,33 @@ class MarketScanner:
 
     def snapshot(self) -> MarketScanSnapshot:
         with self._lock:
+            if self.archive_enabled and not self._running and self._served is None and self._status == "idle" \
+                    and self._archive_checked_pool != self._pool:
+                # 进程刚启动或尚未计算时，优先展示最近一次归档，保证打开页面就能看到数据。
+                self._archive_checked_pool = self._pool
+                self._serve_archive_locked(self._pool, today_only=False)
             return self._snapshot_locked()
+
+    def _serve_archive_locked(self, pool: str, *, today_only: bool) -> bool:
+        if today_only and not has_archive(pool):
+            return False
+        payload = load_latest_archive(pool)
+        if payload is None:
+            return False
+        if today_only and payload.get("archived_date") != datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat():
+            return False
+        allowed = {item.name for item in fields(MarketScanSnapshot)}
+        data = {key: value for key, value in payload.items() if key in allowed}
+        archived_date = str(payload.get("archived_date", ""))
+        self._pool = pool
+        self._version += 1
+        self._start_version = self._version
+        self._served = MarketScanSnapshot(**{**data, "running": False, "status": "finished",
+                                             "status_message": f"已加载 {archived_date} 计算结果",
+                                             "version": self._version, "start_version": self._start_version,
+                                             "archived_date": archived_date, "from_archive": True})
+        self._changed.notify_all()
+        return True
 
     def wait_for_update(self, version: int, timeout: float) -> MarketScanSnapshot:
         with self._changed:
@@ -162,6 +199,8 @@ class MarketScanner:
 
     def _snapshot_locked(self) -> MarketScanSnapshot:
         from data.industry import INDUSTRIES
+        if self._served is not None and not self._running:
+            return replace(self._served, version=self._version, industry_status=INDUSTRIES.status())
         results = [{**asdict(result), **INDUSTRIES.lookup(result.symbol),
                     "universe_rank": self._universe_ranks.get(result.symbol)} for result in self._top_results]
         return MarketScanSnapshot(
@@ -392,6 +431,11 @@ class MarketScanner:
             self._last_finished_at = _format_time(time.time())
             self._status = "data_unavailable" if self._deferred_count else "finished"
             self._mark_changed_locked()
+            if self.archive_enabled:
+                try:
+                    save_archive(asdict(self._snapshot_locked()))
+                except OSError:
+                    pass  # 归档失败不影响本轮结果展示
             return True
 
     def _is_current_run(self, run_id: int) -> bool:

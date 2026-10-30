@@ -22,7 +22,8 @@ async function main() {
       await page.goto(url);
       if (viewport.width < 720) await page.locator("#menu-button").click();
       await page.locator('.nav-item[data-page="workbench"]').click();
-      await page.locator('#workbench-page .research-tabs a[href="#experiments"]').click();
+      if (viewport.width < 720) await page.locator("#menu-button").click();
+      await page.locator('.nav-sub-item[data-target="experiments"]').click();
       await page.locator("#experiment-submit").click();
       await page.locator("#experiment-result").waitFor({ state: "visible", timeout: 60000 });
       assert.match(await page.locator("#experiment-mode").innerText(), /合成演示.*实盘禁用/);
@@ -59,7 +60,8 @@ async function main() {
       assert.match(download.suggestedFilename(), /\.json$/);
       const selected = await page.locator("#experiment-history").inputValue();
       await page.reload();
-      await page.locator('#experiments-page .research-tabs a[href="#experiments"]').click();
+      if (viewport.width < 720) await page.locator("#menu-button").click();
+      await page.locator('.nav-sub-item[data-target="experiments"]').click();
       await page.locator(`#experiment-history option[value="${selected}"]`).waitFor({ state: "attached" });
       await page.locator("#experiment-history").selectOption(selected);
       await page.locator("#experiment-result").waitFor({ state: "visible" });

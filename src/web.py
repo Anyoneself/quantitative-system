@@ -27,6 +27,7 @@ from research.paper import list_sessions, get_session_view
 from analysis.ml_model import ALGORITHMS
 from analysis.market_scanner import MARKET_SCANNER
 from analysis.market_scanner import refresh_market_regime_async
+from analysis.scan_archive import start_daily_scan_scheduler
 from data.industry import INDUSTRIES
 from analysis.scanner import parse_symbols, scan_top_stocks
 from analysis.regime import load_market_regime, regime_payload
@@ -51,6 +52,8 @@ def main(argv: list[str] | None = None) -> int:
     server = _create_server(args.host, args.port)
     server.research_workbench = ResearchWorkbench()
     server.research_workbench.ensure_worker()
+    MARKET_SCANNER.archive_enabled = True
+    server.daily_scan_scheduler = start_daily_scan_scheduler(MARKET_SCANNER)
     host, port = server.server_address
     print(f"Web 服务已启动：http://{host}:{port}")
     try:
@@ -58,6 +61,8 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         return 0
     finally:
+        if getattr(server, "daily_scan_scheduler", None):
+            server.daily_scan_scheduler.stop()
         server.research_workbench.close()
         server.server_close()
     return 0
@@ -431,7 +436,7 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
                 self._send_json({"ok": False, "error": "机器学习算法不支持。"}, status=400)
                 return
             refresh_market_regime_async()
-            MARKET_SCANNER.start(algorithm, top_n, pool=payload.get("pool", "gainers"))
+            MARKET_SCANNER.start(algorithm, top_n, pool=payload.get("pool", "gainers"), force=bool(payload.get("force")))
             INDUSTRIES.refresh(MARKET_SCANNER.refresh_industries)
             self._send_json({"ok": True, "snapshot": asdict(MARKET_SCANNER.snapshot())})
         except json.JSONDecodeError:

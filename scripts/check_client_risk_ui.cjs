@@ -80,6 +80,8 @@ async function main() {
       }
       // Given 本机已登录且未授权行情 When 打开总览 Then 自动分析本地结构但不代用户授权。
       await page.goto(url);
+      if (width < 700) await page.locator("#menu-button").click();
+      await page.locator('.nav-sub-item[data-view="analytics"]').click();
       await page.locator("#risk-sharpe").filter({ hasText: "50.00%" }).waitFor();
       assert.deepEqual(mutations, ["sync"]);
       assert.equal(await page.locator("#client-public-history").isChecked(), false);
@@ -91,6 +93,8 @@ async function main() {
       await navigate("settings");
       await page.locator("#client-public-history").check();
       await navigate("overview");
+      if (width < 700) await page.locator("#menu-button").click();
+      await page.locator('.nav-sub-item[data-view="analytics"]').click();
       await page.locator("#risk-volatility").filter({ hasText: "24.00%" }).waitFor();
       assert.deepEqual(mutations, ["sync", "history-enable"]);
       assert.equal(await page.locator("#risk-sharpe").innerText(), "50.00%");
@@ -122,6 +126,8 @@ async function main() {
       await navigate("settings");
       await page.locator("#client-auto").uncheck();
       await navigate("overview");
+      if (width < 700) await page.locator("#menu-button").click();
+      await page.locator('.nav-sub-item[data-view="analytics"]').click();
       finish = false;
       Object.assign(risk, { status: "PARTIAL", annualized_volatility: null, var_95: null, beta: null,
         sample_status: "历史样本不足", history_curve: [], warnings: ["部分持仓行情不可用"] });
@@ -139,6 +145,8 @@ async function main() {
       await page.locator("#client-public-history").uncheck();
       await page.waitForFunction(() => !document.querySelector("#dashboard-public-history").checked);
       await navigate("overview");
+      if (width < 700) await page.locator("#menu-button").click();
+      await page.locator('.nav-sub-item[data-view="analytics"]').click();
 
       // Given 账户快照已过期 When 展示风险 Then 明确标记历史快照，不能继续表示当前风险。
       snapshot.captured_at = new Date(Date.now() - 61000).toISOString();

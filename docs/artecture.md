@@ -63,6 +63,10 @@ divergence.py                           |      仓位上限 100% / 70% / 50% / 3
                         v
         /api/advise ──> advice.contributions + advice.insight + regime
         market_scanner ──> ScanResult(drivers, confidence, stop, position, …) + snapshot.regime / action_counts / score_summary
+                          |
+                          +--> scan_archive.save_archive（仅完整完成的轮次）--> data/app/market_scans/<pool>/<date>.json
+                          +<-- 打开页面 / 切换股票池时若当日已归档则直接返回，不重复计算；手动“更新候选”传 force 才重算
+        scan_archive.DailyScanScheduler ──每个交易日 08:00（启动时补算）──> 涨幅 500 / 跌幅 500
         /api/market-regime ──> 总览市场环境面板
 ```
 
@@ -123,8 +127,8 @@ quantitative-system/
 │   ├── benchmark_market_scan.py    # 固定合成I/O场景比较4/8并发与重复扫描缓存，不代表实际市场耗时
 │   ├── check_research_ui.cjs        # 组合实验报告、导出、重载、桌面手机布局和净值像素验收
 │   ├── check_forward_ui.cjs         # 前向模拟生命周期、版本冲突、恢复、证据展示和净值像素验收
-│   ├── check_client_browser.cjs     # 隔离浏览器验证总览只读快照、过期与断网、自选持仓联动及桌面手机布局
-│   ├── check_client_risk_ui.cjs     # 自动结构分析、公开行情授权、历史风险轮询、雷达像素及桌面手机回归
+│   ├── check_client_browser.cjs     # 隔离浏览器验证总览只读快照、过期与断网、自选持仓联动及桌面手机布局；净值断言前切换到“净值与风险”视图
+│   ├── check_client_risk_ui.cjs     # 自动结构分析、公开行情授权、历史风险轮询、雷达像素及桌面手机回归；进入总览后先切换到“净值与风险”视图
 │   ├── check_simple_workbench.cjs  # 五页导航、逐帧Top10、九算法切换与旧响应隔离、故障及桌面手机验收
 │   ├── check_trade_ui.cjs           # 隔离浏览器验证买卖草稿、复制、打开客户端、失效与断线及三种视口
 │   ├── check_automation_ui.cjs      # DOM替身验证实盘草案、迟到响应、版本冲突、过期与异常，不访问真实账户
@@ -162,7 +166,8 @@ quantitative-system/
 │   │   ├── insight.py               # 在不改评分的前提下补充置信度（样本/判别力/一致性 + Wilson 区间）、ATR 关键价位、止损、仓位计划与相对大盘强弱
 │   │   ├── sell_advisor.py          # 逐股决策、成本提醒价、仓位、闭市信号、缺失原因与可卖数量的持仓建议
 │   │   ├── scanner.py               # 股票池扫描、入场候选筛选与循环扫描
-│   │   ├── market_scanner.py        # 四类候选池、过滤后配额、即时切换、有界线程、Top10、风险摘要及完整详情、故障待重试计数、结论分布与环境快照
+│   │   ├── market_scanner.py        # 四类候选池、过滤后配额、即时切换、有界线程、Top10、风险摘要及完整详情、故障待重试计数、结论分布与环境快照；Web 进程下按日归档并优先展示当日结果
+│   │   ├── scan_archive.py          # 榜单结果按股票池/日期落盘（data/app/market_scans），每个交易日 08:00 定时计算涨幅/跌幅池，当日已计算则跳过
 │   │   └── service.py               # 串联行情读取、资金流日期对齐、买入分析、环境注入与洞察补充，以及持仓风险分析
 │   ├── backtest/                   # 单股策略回测
 │   │   ├── __init__.py              # 回测包标识
@@ -210,10 +215,11 @@ quantitative-system/
 │   │   ├── __init__.py              # 输出包标识
 │   │   └── formatter.py             # 买入观察和卖出风险结果的文本与 JSON 输出
 │   └── web_static/                 # 原生 Web 前端
-│       ├── index.html              # 六个主分区及五个研究子页；手工账本隐藏且不可交互
+│       ├── index.html              # 六个主分区及五个研究子页；总览拆为账户与持仓 / 净值与风险 / 市场环境三个视图；侧栏分组带子项；手工账本隐藏且不可交互
 │       ├── styles.css              # 设计令牌（A 股红涨绿跌、墨蓝侧栏）、页面样式、布局与响应式适配，末尾为 2026-10 刷新层
 │       ├── app.js                  # 主导航与研究子页、单股验证回测、榜单详情、持仓建议及图表（K 线红涨绿跌）
 │       ├── insight.js              # 市场环境面板与迷你走势、榜单结论分布、评分归因条、置信度、交易计划与相对强弱渲染
+│       ├── sidebar.js              # 左侧导航：分组折叠、子项直达（研究子页 / 榜单与个股 / 总览三个独立视图）、顶栏面包屑、收窄模式、市场脉搏迷你走势与扫描进度；页内不再有搜索框与切换标签
 │       ├── experiments.js          # 独立组合实验、报告与共享图表、来源版本及前向入口
 │       ├── client.js               # 设置页连接与权限、可见页自动同步、风险/建议轮询及过期阻断
 │       ├── trade.js                # 买卖表单、草稿核对与失效、逐字段复制及手动客户端衔接，不提交交易
