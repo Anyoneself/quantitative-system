@@ -8,7 +8,7 @@
       content="QuantLab 提供账户总览、股票买入候选和持仓卖出建议。"
     />
     <title>QuantLab · 量化投资工作台</title>
-    <link rel="stylesheet" href="/styles.css?v=20261031-rec" />
+    <link rel="stylesheet" href="/styles.css?v=20261031-tabs" />
   </head>
   <body>
     <div class="app-shell">
@@ -50,6 +50,7 @@
               <span class="nav-caret" aria-hidden="true"></span>
             </button>
             <div class="nav-sub">
+              <button class="nav-sub-item" type="button" data-target="overview" data-view="guide">开始使用</button>
               <button class="nav-sub-item" type="button" data-target="overview" data-view="account">账户与持仓</button>
               <button class="nav-sub-item" type="button" data-target="overview" data-view="analytics">净值与风险</button>
               <button class="nav-sub-item" type="button" data-target="overview" data-view="market">市场环境</button>
@@ -133,6 +134,7 @@
           <div class="topbar-left">
             <button class="menu-button" id="menu-button" type="button" aria-label="打开导航">☰</button>
             <div class="topbar-crumb" id="topbar-crumb" aria-live="polite"><strong>总览</strong><span>账户与持仓</span></div>
+            <button class="icon-button help-button" id="help-button" type="button" aria-label="这页能做什么" title="这页能做什么" aria-expanded="false" aria-controls="help-drawer">?</button>
           </div>
           <div class="topbar-meta">
             <div class="refresh-meta">
@@ -176,6 +178,7 @@
               </select>
               <button class="icon-button" id="dashboard-refresh" type="button" title="刷新总览快照" aria-label="刷新总览快照">↻</button>
               <button class="text-button" type="button" data-page="settings">账户设置 →</button>
+              <button class="text-button" type="button" id="dashboard-guide-link">开始使用 →</button>
               <label class="client-auto hidden"><input id="dashboard-client-auto" type="checkbox" checked /> 自动同步并分析（30 秒）</label>
               <label class="client-auto hidden"><input id="dashboard-public-history" type="checkbox" /> 允许向腾讯查询持仓代码</label>
               <p id="dashboard-source-status" role="status">尚未读取</p>
@@ -183,7 +186,8 @@
 
             <div class="overview-view hidden" data-view="ops">
               <div class="view-tabs" id="ops-tabs" role="tablist" aria-label="运行与风险分区">
-                <button type="button" role="tab" class="view-tab active" data-ops-tab-button="health" aria-selected="true">运行健康</button>
+                <button type="button" role="tab" class="view-tab active" data-ops-tab-button="health" aria-selected="true">就绪与健康</button>
+                <button type="button" role="tab" class="view-tab" data-ops-tab-button="data" aria-selected="false">数据健康</button>
                 <button type="button" role="tab" class="view-tab" data-ops-tab-button="events" aria-selected="false">事件中心</button>
                 <button type="button" role="tab" class="view-tab" data-ops-tab-button="backup" aria-selected="false">备份与日历</button>
                 <button type="button" role="tab" class="view-tab" data-ops-tab-button="alerts" aria-selected="false">告警推送</button>
@@ -199,7 +203,7 @@
                 <button id="ops-refresh" class="secondary-button" type="button">重新检查</button>
               </section>
               <div id="ops-health-grid" class="ops-health-grid" data-ops-tab="health"></div>
-              <section class="ops-data" aria-label="数据健康" data-ops-tab="health">
+              <section class="ops-data" aria-label="数据健康" data-ops-tab="data">
                 <div class="ops-events-head">
                   <div><h2>数据健康</h2><p class="client-boundary">本地日线、榜单归档、市场环境、原始响应、行业缓存与前向模拟会话的覆盖范围与最新时点；缓存与历史数据明确标识。</p></div>
                   <button id="ops-data-refresh" class="secondary-button" type="button">重新检查</button>
@@ -297,6 +301,31 @@
             </section>
             </div>
 
+            <div class="overview-view hidden" data-view="guide">
+            <section class="guide-panel" id="guide-panel" aria-label="开始使用">
+              <div class="guide-head">
+                <div>
+                  <h2>开始使用</h2>
+                  <p class="client-boundary" id="guide-summary">正在读取系统状态...</p>
+                </div>
+                <div class="trade-fill-actions">
+                  <button id="guide-refresh" class="text-button" type="button">刷新</button>
+                  <button id="guide-toggle" class="text-button" type="button" aria-expanded="true" aria-controls="guide-body">收起</button>
+                </div>
+              </div>
+              <div class="guide-body" id="guide-body">
+                <div class="guide-top">
+                  <div class="guide-next">
+                    <h3>下一步建议</h3>
+                    <ol id="guide-steps"></ol>
+                  </div>
+                  <div class="guide-flow" id="guide-flow" aria-label="今日流程"></div>
+                </div>
+                <h3 class="guide-cap-title">系统能力</h3>
+                <div class="guide-capabilities" id="guide-capabilities"></div>
+              </div>
+            </section>
+            </div>
             <div class="overview-view" data-view="account">
             <section class="metric-grid" id="overview-account" aria-label="账户核心指标">
               <article class="metric-card">
@@ -887,12 +916,14 @@
               </header>
               <div class="view-tabs" id="futures-tabs" role="tablist" aria-label="期货交易分区">
                 <button type="button" role="tab" class="view-tab active" data-futures-tab-button="trade" aria-selected="true">交易</button>
-                <button type="button" role="tab" class="view-tab" data-futures-tab-button="strategy" aria-selected="false">策略与信号</button>
+                <button type="button" role="tab" class="view-tab" data-futures-tab-button="risk" aria-selected="false">风控与通道</button>
+                <button type="button" role="tab" class="view-tab" data-futures-tab-button="strategy" aria-selected="false">策略</button>
+                <button type="button" role="tab" class="view-tab" data-futures-tab-button="plan" aria-selected="false">信号与计划</button>
                 <button type="button" role="tab" class="view-tab" data-futures-tab-button="archive" aria-selected="false">档案与报告</button>
-                <button type="button" role="tab" class="view-tab" data-futures-tab-button="settings" aria-selected="false">规格与设置</button>
+                <button type="button" role="tab" class="view-tab" data-futures-tab-button="account" aria-selected="false">账户与规格</button>
                 <span id="futures-operator" class="view-tabs-note"></span>
               </div>
-              <div class="futures-channel" data-futures-tab="trade">
+              <div class="futures-channel" data-futures-tab="risk">
                 <div class="futures-channel-state"><span class="status-dot" id="futures-channel-dot" data-live="false"></span><div><strong id="futures-channel-name">本地模拟执行器</strong><small id="futures-channel-detail">不发送真实委托</small></div></div>
                 <form id="futures-connect-form" class="futures-channel-actions">
                   <label><span>CTP 网关地址（sidecar）</span><input id="futures-gateway-url" type="url" value="http://127.0.0.1:8765" /></label>
@@ -901,8 +932,8 @@
                   <button id="futures-disconnect" class="secondary-button" type="button" disabled>回到本地模拟</button>
                 </form>
               </div>
-              <p id="futures-message" class="client-boundary" role="status" data-futures-tab="trade">期货委托默认走本地模拟撮合。切换到 CTP 网关需先启动 sidecar（scripts/ctp_gateway.py）；连接失败不会自动回落，真实委托每笔都需确认。</p>
-              <section class="futures-risk" id="futures-risk" aria-label="下单前风控与暂停" data-halted="false" data-futures-tab="trade">
+              <p id="futures-message" class="client-boundary" role="status">期货委托默认走本地模拟撮合。切换到 CTP 网关需先启动 sidecar（scripts/ctp_gateway.py）；连接失败不会自动回落，真实委托每笔都需确认。</p>
+              <section class="futures-risk" id="futures-risk" aria-label="下单前风控与暂停" data-halted="false" data-futures-tab="risk">
                 <div class="futures-risk-head">
                   <div><h2>下单前风控</h2><p class="client-boundary" id="futures-risk-summary">限额尚未读取</p></div>
                   <div class="trade-fill-actions">
@@ -914,7 +945,7 @@
                     <button id="futures-limits-toggle" class="text-button" type="button" aria-expanded="false" aria-controls="futures-limits-form">编辑限额</button>
                   </div>
                 </div>
-                <div id="futures-reconcile-result" class="futures-risk-result hidden" aria-live="polite" data-futures-tab="trade"></div>
+                <div id="futures-reconcile-result" class="futures-risk-result hidden" aria-live="polite" data-futures-tab="risk"></div>
                 <div class="futures-risk-gauges">
                   <div><span>当日实现盈亏 / 停机线</span><strong id="futures-daily-pnl">--</strong></div>
                   <div><span>占用保证金 / 上限</span><strong id="futures-margin-usage">--</strong></div>
@@ -941,7 +972,7 @@
                 </form>
               </section>
               <div class="trade-account-strip futures-account-strip" data-futures-tab="trade">
-                <div><span>账户权益</span><strong id="futures-balance">--</strong></div>
+                <div><span>账户权益 <small id="futures-channel-mini" class="futures-channel-mini">本地模拟</small></span><strong id="futures-balance">--</strong></div>
                 <div><span>可用资金</span><strong id="futures-available">--</strong></div>
                 <div><span>占用保证金</span><strong id="futures-margin">--</strong></div>
                 <div><span>实现盈亏</span><strong id="futures-realized">--</strong><small id="futures-snapshot-time">尚未读取</small></div>
@@ -1054,7 +1085,7 @@
                   <tbody id="futures-strategies"><tr><td colspan="10" class="futures-empty">正在读取...</td></tr></tbody>
                 </table></div>
               </section>
-              <section class="trade-holdings" aria-label="信号" data-futures-tab="strategy">
+              <section class="trade-holdings" aria-label="信号" data-futures-tab="plan">
                 <div class="futures-risk-head">
                   <div><h2>信号</h2><p class="client-boundary">统一策略输出：目标仓位、原因、数据时点与有效期。信号不直接触达通道，只能按信号生成调仓计划再经风控逐笔提交；外部研究进程也可 POST /api/execution/signals 登记。</p></div>
                   <div class="trade-fill-actions">
@@ -1082,7 +1113,7 @@
                   <tbody id="futures-signals"><tr><td colspan="10" class="futures-empty">正在读取...</td></tr></tbody>
                 </table></div>
               </section>
-              <section class="trade-holdings" aria-label="调仓计划" data-futures-tab="strategy">
+              <section class="trade-holdings" aria-label="调仓计划" data-futures-tab="plan">
                 <div class="futures-risk-head">
                   <div><h2>调仓计划</h2><p class="client-boundary">填写目标持仓（每行：合约 多头手数 空头手数 [限价]），系统按当前持仓算差额，先平后开，并对每步做只读风控预检；提交时逐笔确认并重新检查。</p></div>
                   <form id="futures-plan-form" class="futures-inline-form">
@@ -1126,7 +1157,7 @@
                 </div>
                 <div id="futures-report" class="futures-report hidden"></div>
               </section>
-              <section class="trade-holdings" aria-label="账户日终记录" data-futures-tab="archive">
+              <section class="trade-holdings" aria-label="账户日终记录" data-futures-tab="account">
                 <div class="futures-risk-head">
                   <div><h2>账户日终记录</h2><p class="client-boundary">每个交易日收盘后调度器记录通道账户的权益、可用、占用与当日实现盈亏，也可手动记录；出入金与费用口径以柜台为准。</p></div>
                   <button id="futures-snapshot-now" class="secondary-button" type="button">记录当前</button>
@@ -1136,7 +1167,7 @@
                   <tbody id="futures-account-history"><tr><td colspan="8" class="futures-empty">正在读取...</td></tr></tbody>
                 </table></div>
               </section>
-              <section class="trade-holdings" aria-label="合约规格" data-futures-tab="settings">
+              <section class="trade-holdings" aria-label="合约规格" data-futures-tab="account">
                 <div class="futures-risk-head">
                   <div><h2>合约规格</h2><p class="client-boundary">内置乘数与保证金率为常见近似值，用于模拟撮合与保证金估算，可按品种前缀或合约覆盖；真实通道以柜台参数为准。</p></div>
                   <form id="futures-contract-form" class="futures-inline-form">
@@ -1826,14 +1857,25 @@
       </div>
     </div>
 
+    <aside class="help-drawer hidden" id="help-drawer" aria-label="页面帮助">
+      <div class="help-head">
+        <strong id="help-title">帮助</strong>
+        <div class="trade-fill-actions">
+          <button id="help-overview" class="text-button" type="button">系统能力总览</button>
+          <button id="help-close" class="icon-button" type="button" aria-label="关闭帮助">×</button>
+        </div>
+      </div>
+      <div class="help-body" id="help-body"></div>
+    </aside>
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
     <script src="/app.js?v=20261030-fill"></script>
     <script src="/insight.js?v=20261030-insight"></script>
-    <script src="/sidebar.js?v=20261031-ops3"></script>
+    <script src="/sidebar.js?v=20261031-tabs"></script>
     <script src="/client.js"></script>
     <script src="/trade.js"></script>
     <script src="/futures.js"></script>
     <script src="/ops.js"></script>
+    <script src="/guide.js"></script>
     <script src="/automation.js"></script>
     <script src="/experiments.js"></script>
     <script src="/paper.js"></script>

@@ -27,7 +27,7 @@ let futuresDetailOpen = false;
 
 // ---------- 分区标签：交易 / 策略与信号 / 档案与报告 / 规格与设置 ----------
 function applyFuturesTab(tab) {
-  futuresTab = ["trade", "strategy", "archive", "settings"].includes(tab) ? tab : "trade";
+  futuresTab = ["trade", "risk", "strategy", "plan", "archive", "account"].includes(tab) ? tab : "trade";
   document.querySelectorAll("#futures-view [data-futures-tab]").forEach((node) => {
     let show = node.dataset.futuresTab === futuresTab;
     if (node.id === "futures-order-detail") show = show && futuresDetailOpen;
@@ -89,6 +89,11 @@ function renderFuturesStatus(status) {
   const halted = Boolean(status?.halted);
   document.querySelector("#futures-channel-dot").dataset.live = String(live);
   setText("#futures-channel-name", live ? "CTP 期货通道" : "本地模拟执行器");
+  const mini = document.querySelector("#futures-channel-mini");
+  if (mini) {
+    mini.textContent = live ? "CTP 真实通道" : "本地模拟";
+    mini.dataset.live = String(live);
+  }
   setText("#futures-channel-detail", live
     ? (status.connected ? "已连接 sidecar，委托将发送到期货通道" : "通道未就绪")
     : "不发送真实委托；按标记价本地撮合，T+0 多空开平");
@@ -903,7 +908,7 @@ function renderFuturesReconcile(result) {
   head.dataset.allowed = String(Boolean(result.ok));
   head.textContent = result.error ? `对账未完成：${result.error}` : result.summary;
   box.append(head);
-  applyFuturesTab("trade");
+  applyFuturesTab("risk");
   const list = document.createElement("ul");
   list.className = "futures-detail-list";
   (result.resolved || []).forEach((item) => list.append(futuresListItem(
@@ -959,6 +964,7 @@ document.querySelector("#futures-flatten").addEventListener("click", async () =>
   document.querySelector("#futures-plan-targets").value = held.map((cells) => `${cells[0]} 0 0`).join("\n");
   document.querySelector("#futures-plan-strategy").value = "";
   setFuturesMessage("已按全部持仓生成“目标为零”的调仓计划草稿，核对预检结果后点“提交通过的步骤”；停牌或无标记价的合约可能无法成交。", "");
+  applyFuturesTab("plan");
   document.querySelector("#futures-plan-form").requestSubmit();
 });
 

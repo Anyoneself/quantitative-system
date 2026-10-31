@@ -129,7 +129,7 @@ function renderTopbarCrumb(page, mode) {
 
 // 总览模块的三个独立视图：账户与持仓 / 净值与风险 / 市场环境，互不堆叠。
 function setOverviewView(view) {
-  const known = ["account", "analytics", "market", "ops"];
+  const known = ["guide", "account", "analytics", "market", "ops"];
   overviewView = known.includes(view) ? view : "account";
   document.querySelectorAll("#overview-page .overview-view").forEach((node) => {
     node.classList.toggle("hidden", node.dataset.view !== overviewView);
@@ -140,6 +140,7 @@ function setOverviewView(view) {
     else if (typeof loadMarketRegime === "function") loadMarketRegime();
   }
   if (overviewView === "ops" && typeof loadOpsView === "function") loadOpsView();
+  if (overviewView === "guide" && typeof loadGuide === "function") loadGuide();
   // 图表所在视图刚显示时画布尺寸才有效，借用 resize 流程重绘净值与雷达。
   window.dispatchEvent(new Event("resize"));
   window.scrollTo({ top: 0, behavior: "auto" });

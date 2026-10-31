@@ -8,7 +8,7 @@ let opsRequestVersion = 0;
 let opsTab = "health";
 
 function applyOpsTab(tab) {
-  opsTab = ["health", "events", "backup", "alerts"].includes(tab) ? tab : "health";
+  opsTab = ["health", "data", "events", "backup", "alerts"].includes(tab) ? tab : "health";
   document.querySelectorAll("[data-ops-tab]").forEach((node) => node.classList.toggle("hidden", node.dataset.opsTab !== opsTab));
   document.querySelectorAll("[data-ops-tab-button]").forEach((button) => {
     const active = button.dataset.opsTabButton === opsTab;

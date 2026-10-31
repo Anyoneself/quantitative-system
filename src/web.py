@@ -208,6 +208,14 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
         if path.startswith("/api/ops/"):
             self._handle_ops(path, mutation=False)
             return
+        if path == "/api/guide":
+            from api.guide import build_guide
+            try:
+                self._send_json(build_guide(self.server, MARKET_SCANNER))
+            except Exception as exc:  # noqa: BLE001 - 向导只读，失败给出明确响应
+                self.log_error("向导读取失败：%s", exc)
+                self._send_json({"ok": False, "error": f"向导读取失败：{exc}"}, status=500)
+            return
         if path == "/api/trade/recommendations":
             from api.recommendations import build_buy_recommendations
             try:
