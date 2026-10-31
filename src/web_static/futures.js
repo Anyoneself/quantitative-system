@@ -18,6 +18,7 @@ let futuresLimits = null;
 let futuresRequestVersion = 0;
 let futuresPollTimer = null;
 let futuresReport = null;
+let futuresPlan = null;
 
 function futuresVisible() {
   return currentPage === "trade" && typeof tradeView !== "undefined" && tradeView === "futures";
@@ -88,6 +89,12 @@ function renderFuturesRisk(risk) {
 
 async function loadFuturesSnapshot() {
   const version = ++futuresRequestVersion;
+  if (!document.querySelector("#futures-positions tr")) {
+    futuresEmptyRow(document.querySelector("#futures-positions"), 5, "正在读取...");
+    futuresEmptyRow(document.querySelector("#futures-orders"), 9, "正在读取...");
+    futuresEmptyRow(document.querySelector("#futures-fills"), 6, "正在读取...");
+    setText("#futures-snapshot-time", "正在读取...");
+  }
   try {
     const payload = await futuresRequest("/snapshot");
     if (version !== futuresRequestVersion) return;
@@ -691,6 +698,103 @@ document.querySelector("#futures-report-form").addEventListener("submit", (event
 document.querySelector("#futures-report-download").addEventListener("click", downloadFuturesReport);
 document.querySelector("#futures-order-detail-close").addEventListener("click", () => {
   document.querySelector("#futures-order-detail").classList.add("hidden");
+});
+
+// ---------- 调仓计划 ----------
+function parseFuturesTargets(text) {
+  const targets = [];
+  text.split(/\n+/).map((line) => line.trim()).filter(Boolean).forEach((line, index) => {
+    const parts = line.split(/[\s,，]+/).filter(Boolean);
+    if (parts.length < 3) throw new Error(`第 ${index + 1} 行需要“合约 多头手数 空头手数 [限价]”`);
+    const [symbol, longText, shortText, priceText] = parts;
+    const long = Number(longText);
+    const short = Number(shortText);
+    if (!Number.isInteger(long) || !Number.isInteger(short) || long < 0 || short < 0) {
+      throw new Error(`第 ${index + 1} 行手数必须是非负整数`);
+    }
+    const target = { symbol, long, short };
+    if (priceText !== undefined) {
+      const price = Number(priceText);
+      if (!(price > 0)) throw new Error(`第 ${index + 1} 行限价必须大于 0`);
+      target.price = price;
+    }
+    targets.push(target);
+  });
+  if (!targets.length) throw new Error("请至少填写一行目标持仓。");
+  return targets;
+}
+
+function renderFuturesPlan(plan) {
+  futuresPlan = plan;
+  const body = document.querySelector("#futures-plan-steps");
+  const submit = document.querySelector("#futures-plan-submit");
+  if (!plan || !plan.steps.length) {
+    futuresEmptyRow(body, 8, plan ? "目标与当前持仓一致，无需调仓" : "尚未生成计划");
+    submit.disabled = true;
+    setText("#futures-plan-note", plan ? plan.note : "");
+    return;
+  }
+  body.replaceChildren(...plan.steps.map((step) => {
+    const risk = document.createElement("span");
+    risk.className = "futures-plan-risk";
+    risk.dataset.allowed = String(Boolean(step.risk.allowed));
+    risk.textContent = step.risk.allowed ? "通过" : `未通过：${step.risk.reason}`;
+    risk.title = step.risk.checks.map((check) => `${check.label}：${check.message}`).join("\n");
+    return futuresRow([
+      String(step.step), step.symbol, `${step.current_long} / ${step.current_short}`, `${step.target_long} / ${step.target_short}`,
+      `${futuresDirectionLabel(step.direction)}${FUTURES_OFFSET_LABELS[step.offset]}`, String(step.volume),
+      step.price === null || step.price === undefined ? "市价" : formatOptionalNumber(step.price), risk,
+    ]);
+  }));
+  const allowed = plan.steps.filter((step) => step.risk.allowed).length;
+  submit.disabled = allowed === 0;
+  setText("#futures-plan-note", `${plan.steps.length} 步，预检通过 ${allowed} 步、未通过 ${plan.blocked} 步。${plan.note}`);
+}
+
+document.querySelector("#futures-plan-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  let targets;
+  try {
+    targets = parseFuturesTargets(document.querySelector("#futures-plan-targets").value);
+  } catch (error) {
+    setFuturesError(error.message);
+    return;
+  }
+  await runFuturesAction(async () => {
+    const payload = await futuresRequest("/plan", { targets });
+    renderFuturesPlan(payload.plan);
+  }, "生成计划失败");
+});
+
+document.querySelector("#futures-plan-submit").addEventListener("click", async () => {
+  if (!futuresPlan) return;
+  const steps = futuresPlan.steps.filter((step) => step.risk.allowed);
+  if (!steps.length) return;
+  const summary = steps.map((step) => `${step.step}. ${futuresDirectionLabel(step.direction)}${FUTURES_OFFSET_LABELS[step.offset]} ${step.symbol} ${step.volume} 手`).join("\n");
+  const live = Boolean(futuresStatus?.live);
+  if (!window.confirm(`${live ? "将通过 CTP 通道逐笔发送真实委托" : "将逐笔提交模拟委托"}：\n${summary}\n确定？`)) return;
+  const results = [];
+  await runFuturesAction(async () => {
+    for (const step of steps) {
+      const clientOrderId = typeof createClientRequestId === "function" ? createClientRequestId() : `${Date.now()}-${step.step}`;
+      try {
+        const payload = await futuresRequest("/order", {
+          symbol: step.symbol, direction: step.direction, offset: step.offset, volume: step.volume,
+          price: step.price ?? null, note: `调仓计划第 ${step.step} 步`, client_order_id: clientOrderId,
+        });
+        results.push(`${step.step}. ${FUTURES_STATUS_LABELS[payload.order.status] || payload.order.status}${payload.order.reject_reason ? `：${payload.order.reject_reason}` : ""}`);
+        if (payload.order.status === "REJECTED" || payload.order.status === "UNKNOWN") break;  // 不在异常后继续加风险
+      } catch (error) {
+        results.push(`${step.step}. 失败：${error.message}`);
+        break;
+      }
+    }
+    setFuturesMessage(`调仓计划提交结果：${results.join("；")}${results.length < steps.length ? "；其余步骤已停止，请核对后重新生成计划" : ""}`,
+      results.every((item) => /全部成交|已报|部分成交/.test(item)) ? "ok" : "error");
+    renderFuturesPlan(null);
+    document.querySelector("#futures-plan-steps").replaceChildren();
+    futuresEmptyRow(document.querySelector("#futures-plan-steps"), 8, "计划已提交，请重新生成以查看剩余差额");
+  }, "调仓提交中断");
 });
 
 (() => {

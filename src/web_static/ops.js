@@ -13,15 +13,24 @@ function opsVisible() {
 async function loadOpsView() {
   const version = ++opsRequestVersion;
   setText("#ops-summary", "正在检查...");
-  const [health, events] = await Promise.allSettled([
+  if (!document.querySelector("#ops-health-grid .ops-card")) renderOpsPlaceholder("#ops-health-grid", "正在检查运行健康...");
+  if (!document.querySelector("#ops-data-grid .ops-card")) renderOpsPlaceholder("#ops-data-grid", "正在检查数据健康...");
+  const [health, events, data, backups, alerts] = await Promise.allSettled([
     requestJson("/api/ops/health", { cache: "no-store" }),
     requestJson(`/api/execution/events?${opsEventQuery()}`, { cache: "no-store" }),
+    requestJson("/api/ops/data-health", { cache: "no-store" }),
+    requestJson("/api/ops/backups", { cache: "no-store" }),
+    requestJson("/api/execution/alerts", { cache: "no-store" }),
   ]);
   if (version !== opsRequestVersion) return;
   if (health.status === "fulfilled") renderOpsHealth(health.value);
   else setText("#ops-summary", `运行健康检查失败：${health.reason?.message || "未知错误"}`);
   if (events.status === "fulfilled") renderOpsEvents(events.value.events || []);
   else renderOpsEventsError(events.reason?.message || "未知错误");
+  if (data.status === "fulfilled") renderOpsCards("#ops-data-grid", data.value.items);
+  else renderOpsPlaceholder("#ops-data-grid", `数据健康检查失败：${data.reason?.message || "未知错误"}`);
+  if (backups.status === "fulfilled") renderOpsBackups(backups.value.backups || []);
+  if (alerts.status === "fulfilled" && !opsAlertsDirty) renderOpsAlerts(alerts.value);
   window.clearTimeout(opsPollTimer);
   if (opsVisible()) opsPollTimer = window.setTimeout(() => { if (opsVisible()) loadOpsView(); }, 15000);
 }
@@ -34,11 +43,21 @@ function opsEventQuery() {
   return params.toString();
 }
 
-function renderOpsHealth(payload) {
-  const grid = document.querySelector("#ops-health-grid");
+let opsAlertsDirty = false;
+
+function renderOpsPlaceholder(selector, text) {
+  const grid = document.querySelector(selector);
+  const note = document.createElement("p");
+  note.className = "client-boundary";
+  note.textContent = text;
+  grid.replaceChildren(note);
+}
+
+function renderOpsCards(selector, items) {
+  const grid = document.querySelector(selector);
   grid.replaceChildren();
   const counts = { ok: 0, warning: 0, critical: 0, unknown: 0 };
-  payload.items.forEach((item) => {
+  items.forEach((item) => {
     counts[item.state] = (counts[item.state] || 0) + 1;
     const card = document.createElement("article");
     card.className = "ops-card";
@@ -58,6 +77,11 @@ function renderOpsHealth(payload) {
     card.append(head, summary);
     grid.append(card);
   });
+  return counts;
+}
+
+function renderOpsHealth(payload) {
+  const counts = renderOpsCards("#ops-health-grid", payload.items);
   const overall = OPS_STATE_LABELS[payload.overall] || payload.overall;
   setText("#ops-summary", `总体：${overall} · 严重 ${counts.critical} · 警告 ${counts.warning} · 正常 ${counts.ok} · 未检查 ${counts.unknown} · 检查于 ${new Date(payload.checked_at).toLocaleTimeString("zh-CN")}`);
   document.querySelector("#ops-summary").dataset.state = payload.overall;
@@ -140,6 +164,110 @@ async function acknowledgeOpsEvent(eventId, button) {
   }
 }
 
+function renderOpsBackups(backups) {
+  const body = document.querySelector("#ops-backups");
+  if (!backups.length) {
+    const row = document.createElement("tr");
+    const cell = document.createElement("td");
+    cell.colSpan = 6;
+    cell.className = "futures-empty";
+    cell.textContent = "尚无备份";
+    row.append(cell);
+    body.replaceChildren(row);
+    return;
+  }
+  body.replaceChildren(...backups.slice(0, 20).map((backup) => {
+    const row = document.createElement("tr");
+    const cells = [
+      new Date(backup.created_at).toLocaleString("zh-CN"), backup.name, `${Math.round(backup.size / 1024)} KB`,
+      backup.integrity, backup.verified_at ? `${backup.restorable === false ? "失败" : "通过"} ${new Date(backup.verified_at).toLocaleString("zh-CN")}` : "未演练",
+    ];
+    cells.forEach((text) => {
+      const cell = document.createElement("td");
+      cell.textContent = text;
+      row.append(cell);
+    });
+    const actionCell = document.createElement("td");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "secondary-button ops-ack";
+    button.textContent = "演练校验";
+    button.disabled = !backup.exists;
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      try {
+        const payload = await requestJson("/api/ops/backups/verify", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: backup.name }),
+        });
+        showToast(payload.backup.restorable ? "恢复演练通过" : "恢复演练失败，请查看事件");
+        loadOpsView();
+      } catch (error) {
+        button.disabled = false;
+        showToast(`演练失败：${error.message}`);
+      }
+    });
+    actionCell.append(button);
+    row.append(actionCell);
+    return row;
+  }));
+}
+
+function renderOpsAlerts(payload) {
+  const settings = payload.alerts || {};
+  document.querySelector("#alerts-enabled").checked = Boolean(settings.enabled);
+  document.querySelector("#alerts-url").value = settings.webhook_url || "";
+  document.querySelector("#alerts-severity").value = settings.min_severity || "warning";
+  const status = payload.status || {};
+  setText("#alerts-status", settings.enabled
+    ? `已推送 ${status.delivered || 0} 次，失败 ${status.failed || 0} 次${status.last_error ? `；最近错误：${status.last_error}` : ""}`
+    : "未启用");
+}
+
+document.querySelector("#ops-alerts-form").addEventListener("input", () => { opsAlertsDirty = true; });
+document.querySelector("#ops-alerts-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  try {
+    const payload = await requestJson("/api/execution/alerts", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        enabled: document.querySelector("#alerts-enabled").checked,
+        webhook_url: document.querySelector("#alerts-url").value.trim(),
+        min_severity: document.querySelector("#alerts-severity").value,
+      }),
+    });
+    opsAlertsDirty = false;
+    renderOpsAlerts(payload);
+    showToast("推送设置已保存");
+  } catch (error) {
+    setText("#alerts-status", `保存失败：${error.message}`);
+  }
+});
+
+document.querySelector("#ops-backup-now").addEventListener("click", async () => {
+  const button = document.querySelector("#ops-backup-now");
+  button.disabled = true;
+  try {
+    const payload = await requestJson("/api/ops/backup", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    showToast(`已备份 ${payload.backup.name}`);
+    loadOpsView();
+  } catch (error) {
+    showToast(`备份失败：${error.message}`);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+document.querySelector("#ops-scheduler-run").addEventListener("click", async () => {
+  try {
+    const payload = await requestJson("/api/ops/scheduler/run", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    showToast(payload.completed.length ? `已运行：${payload.completed.join("、")}` : "没有到期的调度任务");
+    loadOpsView();
+  } catch (error) {
+    showToast(`运行失败：${error.message}`);
+  }
+});
+
+document.querySelector("#ops-data-refresh").addEventListener("click", () => loadOpsView());
 document.querySelector("#ops-refresh").addEventListener("click", () => loadOpsView());
 document.querySelector("#ops-severity").addEventListener("change", () => loadOpsView());
 document.querySelector("#ops-unacked").addEventListener("change", () => loadOpsView());

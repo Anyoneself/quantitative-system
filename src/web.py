@@ -31,7 +31,8 @@ from analysis.scan_archive import start_daily_scan_scheduler
 from execution.service import ExecutionService
 from execution.gateway import ExecutionError
 from execution.contracts import contract_spec as futures_contract_spec
-from api.ops import build_ops_health
+from api.ops import build_data_health, build_ops_health
+from execution.scheduler import start_execution_scheduler
 from data.industry import INDUSTRIES
 from analysis.scanner import parse_symbols, scan_top_stocks
 from analysis.regime import load_market_regime, regime_payload
@@ -59,6 +60,7 @@ def main(argv: list[str] | None = None) -> int:
     MARKET_SCANNER.archive_enabled = True
     server.daily_scan_scheduler = start_daily_scan_scheduler(MARKET_SCANNER)
     server.execution_service = ExecutionService(contract_spec=futures_contract_spec)
+    server.execution_scheduler = start_execution_scheduler(server.execution_service)
     host, port = server.server_address
     print(f"Web 服务已启动：http://{host}:{port}")
     try:
@@ -68,6 +70,8 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         if getattr(server, "daily_scan_scheduler", None):
             server.daily_scan_scheduler.stop()
+        if getattr(server, "execution_scheduler", None):
+            server.execution_scheduler.stop()
         server.research_workbench.close()
         server.server_close()
     return 0
@@ -162,6 +166,9 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
         if path.startswith("/api/execution/"):
             self._handle_execution(path, mutation=True)
             return
+        if path.startswith("/api/ops/"):
+            self._handle_ops(path, mutation=True)
+            return
         portfolio_route = _portfolio_route(path)
         if portfolio_route and portfolio_route[1] == "transactions":
             self._handle_record_transaction(portfolio_route[0])
@@ -189,8 +196,8 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
         if path.startswith("/api/execution/"):
             self._handle_execution(path, mutation=False, query=parse_qs(parsed.query))
             return
-        if path == "/api/ops/health":
-            self._handle_ops_health()
+        if path.startswith("/api/ops/"):
+            self._handle_ops(path, mutation=False)
             return
         if path == "/api/market-regime":
             force = parse_qs(parsed.query).get("refresh", ["0"])[0] == "1"
@@ -502,12 +509,35 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
         except json.JSONDecodeError:
             self._send_json({"ok": False, "error": "请求不是有效 JSON。"}, status=400)
 
-    def _handle_ops_health(self) -> None:
+    def _handle_ops(self, path: str, *, mutation: bool) -> None:
         try:
-            self._send_json(build_ops_health(self.server))
-        except Exception as exc:  # noqa: BLE001 - 健康检查自身失败也要给出明确响应
-            self.log_error("运行健康检查失败：%s", exc)
-            self._send_json({"ok": False, "error": f"运行健康检查失败：{exc}"}, status=500)
+            validate_research_request(self.headers, mutation=False, token="")
+        except BridgeError as exc:
+            self._send_json({"ok": False, "error": str(exc), "code": exc.code}, status=403)
+            return
+        parts = [part for part in path.split("/")[3:] if part]
+        try:
+            if mutation:
+                try:
+                    payload = self._read_json()
+                except json.JSONDecodeError:
+                    payload = {}
+                result = _ops_mutation(self.server, parts, payload)
+            else:
+                result = _ops_query(self.server, parts)
+            if result is None:
+                self._send_json({"ok": False, "error": "未知的运行接口。"}, status=404)
+                return
+            self._send_json({"ok": True, **result})
+        except LookupError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=404)
+        except ValueError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=422)
+        except ExecutionError as exc:
+            self._send_json({"ok": False, "error": str(exc), "code": exc.code}, status=422)
+        except Exception as exc:  # noqa: BLE001 - 运维接口自身失败也要给出明确响应
+            self.log_error("运行接口失败：%s", exc)
+            self._send_json({"ok": False, "error": f"运行接口失败：{exc}"}, status=500)
 
     def _handle_health(self) -> None:
         try:
@@ -744,6 +774,51 @@ def _execution_query(service, parts: list[str], query: dict):
         return {"risk": service.limits(), "halt": service.halt_state()}
     if parts == ["report"]:
         return service.daily_report(query)
+    if parts == ["alerts"]:
+        return service.alerts()
+    if parts == ["alerts", "summary"]:
+        summary = service.ops_summary()
+        return {"counts": summary["counts"], "status": summary["status"]}
+    return None
+
+
+def _ops_query(server, parts: list[str]):
+    if parts == ["health"]:
+        return build_ops_health(server)
+    if parts == ["data-health"]:
+        return build_data_health()
+    if parts == ["backups"]:
+        from storage.backup import list_backups
+        return {"backups": list_backups()}
+    if parts == ["scheduler"]:
+        scheduler = getattr(server, "execution_scheduler", None)
+        return {"scheduler": scheduler.status() if scheduler else None}
+    return None
+
+
+def _ops_mutation(server, parts: list[str], payload: dict):
+    if parts == ["backup"]:
+        from storage.backup import create_backup
+        record = create_backup(reason=str(payload.get("reason") or "manual")[:60])
+        service = getattr(server, "execution_service", None)
+        if service is not None:
+            service.record_event("BACKUP", "info", f"已创建数据库备份 {record['name']}（{record['size'] // 1024} KB，完整性 {record['integrity']}）",
+                                 detail={"name": record["name"], "sha256": record["sha256"]})
+        return {"backup": record}
+    if parts == ["backups", "verify"]:
+        from storage.backup import verify_backup
+        record = verify_backup(str(payload.get("name", "")))
+        service = getattr(server, "execution_service", None)
+        if service is not None:
+            service.record_event("BACKUP_VERIFIED", "info" if record["restorable"] else "critical",
+                                 f"备份 {record['name']} 恢复演练{'通过' if record['restorable'] else '失败'}：完整性 {record['integrity']}，哈希{'一致' if record['hash_match'] else '不一致'}",
+                                 detail={"name": record["name"]})
+        return {"backup": record}
+    if parts == ["scheduler", "run"]:
+        scheduler = getattr(server, "execution_scheduler", None)
+        if scheduler is None:
+            raise LookupError("调度器未启动。")
+        return {"completed": scheduler.run_due_tasks(), "scheduler": scheduler.status()}
     return None
 
 
@@ -766,6 +841,10 @@ def _execution_mutation(service, parts: list[str], payload: dict):
         if payload:
             raise ExecutionError("BAD_REQUEST", "对账不接受参数。")
         return {"reconcile": service.reconcile(trigger="manual")}
+    if parts == ["plan"]:
+        return service.plan_rebalance(payload)
+    if parts == ["alerts"]:
+        return service.save_alerts(payload)
     if len(parts) == 3 and parts[0] == "events" and parts[2] == "ack":
         return service.acknowledge_event(parts[1])
     return None

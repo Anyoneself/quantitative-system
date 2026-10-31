@@ -8,9 +8,12 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import sqlite3
 import threading
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -23,6 +26,9 @@ from storage.connection import connect_database
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 LIMITS_KEY = "risk_limits"
 HALT_KEY = "halt"
+ALERTS_KEY = "alerts"
+SEVERITY_RANK = {"info": 0, "warning": 1, "critical": 2}
+DEFAULT_ALERTS = {"enabled": False, "webhook_url": "", "min_severity": "warning"}
 OPEN_STATUSES = ("PENDING", "SUBMITTED", "PARTIAL")
 STATUS_LABELS = {"PENDING": "待报", "SUBMITTED": "已报", "PARTIAL": "部分成交", "FILLED": "全部成交",
                  "CANCELLED": "已撤单", "REJECTED": "已拒绝", "UNKNOWN": "结果未知"}
@@ -44,6 +50,8 @@ class ExecutionService:
         self._recovered = False
         self.last_recovery: dict | None = None
         self.last_reconcile: dict | None = None
+        self._alert_recent: dict[tuple[str, str], float] = {}
+        self.alert_status: dict = {"delivered": 0, "failed": 0, "last_error": "", "last_delivered_at": None}
 
     # ---------- 存储 ----------
     @contextlib.contextmanager
@@ -74,6 +82,70 @@ class ExecutionService:
                detail: dict | None = None) -> None:
         repo.insert_event(connection, at=self._clock(), kind=kind, severity=severity, message=message,
                           gateway=self._gateway.name, order_id=order_id, detail=detail)
+        self._notify(kind, severity, message, order_id)
+
+    def record_event(self, kind: str, severity: str, message: str, *, order_id: str | None = None,
+                     detail: dict | None = None) -> None:
+        """供其他模块（备份、调度）写入运行事件。"""
+        self._with_db(lambda c: self._event(c, kind, severity, message, order_id=order_id, detail=detail), required=False)
+
+    # ---------- 告警推送（OPS-03） ----------
+    def alerts(self) -> dict:
+        record = self._with_db(lambda c: repo.get_setting(c, ALERTS_KEY), required=False)
+        value = {**DEFAULT_ALERTS, **(record["value"] if record else {})}
+        return {"alerts": value, "revision": record["revision"] if record else 0, "status": self.alert_status}
+
+    def save_alerts(self, payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            raise ExecutionError("BAD_REQUEST", "请求必须是对象。")
+        value = dict(DEFAULT_ALERTS)
+        if "enabled" in payload:
+            if not isinstance(payload["enabled"], bool):
+                raise ExecutionError("BAD_REQUEST", "enabled 必须是布尔值。")
+            value["enabled"] = payload["enabled"]
+        url = str(payload.get("webhook_url", "")).strip()
+        if url and not (url.startswith("https://") or url.startswith("http://")) or len(url) > 500:
+            raise ExecutionError("BAD_REQUEST", "webhook_url 必须是 http(s) 地址且不超过 500 字符。")
+        if value["enabled"] and not url:
+            raise ExecutionError("BAD_REQUEST", "启用推送需要填写 webhook 地址。")
+        value["webhook_url"] = url
+        severity = str(payload.get("min_severity", "warning"))
+        if severity not in SEVERITY_RANK:
+            raise ExecutionError("BAD_REQUEST", "min_severity 只能是 info / warning / critical。")
+        value["min_severity"] = severity
+        record = self._with_db(lambda c: repo.save_setting(c, ALERTS_KEY, value, expected_revision=None), required=True)
+        return {"alerts": record["value"], "revision": record["revision"], "status": self.alert_status}
+
+    def _notify(self, kind: str, severity: str, message: str, order_id: str | None) -> None:
+        try:
+            settings = self.alerts()["alerts"]
+        except Exception:  # noqa: BLE001
+            return
+        if not settings.get("enabled") or not settings.get("webhook_url"):
+            return
+        if SEVERITY_RANK.get(severity, 0) < SEVERITY_RANK.get(settings.get("min_severity", "warning"), 1):
+            return
+        now = self._clock()
+        key = (kind, message)
+        self._alert_recent = {k: v for k, v in self._alert_recent.items() if now - v < 300}
+        if key in self._alert_recent:
+            return  # 5 分钟内同类同文告警去重
+        self._alert_recent[key] = now
+        body = json.dumps({"source": "quantitative-system", "kind": kind, "severity": severity, "message": message,
+                           "order_id": order_id, "gateway": self._gateway.name, "at": now}, ensure_ascii=False).encode()
+        threading.Thread(target=self._deliver, args=(settings["webhook_url"], body), daemon=True).start()
+
+    def _deliver(self, url: str, body: bytes) -> None:
+        request = urllib.request.Request(url, data=body, method="POST", headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=8) as response:
+                response.read()
+            self.alert_status["delivered"] += 1
+            self.alert_status["last_delivered_at"] = self._clock()
+            self.alert_status["last_error"] = ""
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            self.alert_status["failed"] += 1
+            self.alert_status["last_error"] = str(exc)[:200]
 
     # ---------- 标记价 / 通道 ----------
     def set_mark(self, symbol: str, price: float) -> dict:
@@ -319,6 +391,84 @@ class ExecutionService:
 
             self._with_db(record, required=False)
             return {"order": order.to_dict()}
+
+    # ---------- 调仓计划（PORT-02 / UI-03） ----------
+    def plan_rebalance(self, payload: dict) -> dict:
+        """目标持仓 → 调仓步骤：先平后开，按当前持仓算差额，每步做一次只读风控预检（不预占、不发送）。
+
+        预检基于当前账户与持仓，不模拟前序步骤的影响；真正提交时每笔仍会重新完整检查。
+        """
+        if not isinstance(payload, dict) or not isinstance(payload.get("targets"), list):
+            raise ExecutionError("BAD_REQUEST", "targets 必须是列表。")
+        targets = payload["targets"]
+        if not 1 <= len(targets) <= 50:
+            raise ExecutionError("BAD_REQUEST", "目标持仓需要 1 到 50 个合约。")
+        with self._lock:
+            self._ensure_recovered()
+            gateway = self._gateway
+            status = self.status()
+            account = self._safe(gateway.account)
+            positions = {item.symbol: item for item in (self._safe(gateway.positions) or [])}
+            halted = self.halt_state()
+            halted["daily_realized"] = self._daily_realized(account)
+            now = self._clock()
+            limits_record = self.limits()
+            recent = self._with_db(lambda c: repo.recent_order_times(c, now - 60), required=False) or []
+            steps = []
+            seen = set()
+            for raw in targets:
+                if not isinstance(raw, dict) or not isinstance(raw.get("symbol"), str) or not raw["symbol"].strip():
+                    raise ExecutionError("BAD_REQUEST", "每个目标需要 symbol。")
+                symbol = raw["symbol"].strip()
+                if symbol in seen:
+                    raise ExecutionError("BAD_REQUEST", f"合约 {symbol} 重复。")
+                seen.add(symbol)
+                target_long, target_short = _target_volume(raw.get("long", 0)), _target_volume(raw.get("short", 0))
+                price = raw.get("price")
+                if price not in (None, ""):
+                    try:
+                        price = float(price)
+                    except (TypeError, ValueError) as exc:
+                        raise ExecutionError("BAD_REQUEST", f"{symbol} 的价格非法。") from exc
+                    if price <= 0:
+                        raise ExecutionError("BAD_REQUEST", f"{symbol} 的价格必须大于 0。")
+                else:
+                    price = None
+                current = positions.get(symbol)
+                cur_long = current.long_volume if current else 0
+                cur_short = current.short_volume if current else 0
+                legs = []
+                if target_long < cur_long:
+                    legs.append(("SHORT", "CLOSE", cur_long - target_long))
+                if target_short < cur_short:
+                    legs.append(("LONG", "CLOSE", cur_short - target_short))
+                if target_long > cur_long:
+                    legs.append(("LONG", "OPEN", target_long - cur_long))
+                if target_short > cur_short:
+                    legs.append(("SHORT", "OPEN", target_short - cur_short))
+                for direction, offset, volume in legs:
+                    request = OrderRequest(symbol=symbol, direction=direction, offset=offset, volume=volume, price=price)
+                    reference = price if price is not None else self._marks.get(symbol)
+                    risk = evaluate_order(request, limits=limits_record["limits"], limits_revision=limits_record["revision"],
+                                          account=account, positions=list(positions.values()), reference_price=reference,
+                                          contract_spec=self._contract_spec(symbol), status=status, halted=halted,
+                                          recent_order_times=recent, now=now)
+                    steps.append({"symbol": symbol, "direction": direction, "offset": offset, "volume": volume,
+                                  "price": price, "current_long": cur_long, "current_short": cur_short,
+                                  "target_long": target_long, "target_short": target_short, "risk": risk.to_dict()})
+            # 先平后开：降低风险的步骤排在前面
+            steps.sort(key=lambda step: 0 if step["offset"] == "CLOSE" else 1)
+            for index, step in enumerate(steps, start=1):
+                step["step"] = index
+            plan = {"steps": steps, "status": status, "created_at": now,
+                    "blocked": sum(1 for step in steps if not step["risk"]["allowed"]),
+                    "note": "预检基于当前持仓与资金，不含前序步骤影响；提交时每笔重新检查。目标与当前一致的合约不产生步骤。"}
+            if steps:
+                self._with_db(lambda c: self._event(c, "PLAN_CREATED", "info",
+                                                    f"生成调仓计划 {len(steps)} 步（预检未通过 {plan['blocked']} 步）",
+                                                    detail={"steps": [{k: v for k, v in s.items() if k != "risk"} for s in steps]}),
+                              required=False)
+            return {"plan": plan}
 
     # ---------- 快照 / 同步 ----------
     def _sync_gateway_state(self) -> dict:
@@ -597,6 +747,31 @@ class ExecutionService:
             row["buy_volume" if fill["direction"] == "LONG" else "sell_volume"] += fill["volume"]
             row["open_volume" if fill["offset"] == "OPEN" else "close_volume"] += fill["volume"]
             row["notional"] += notional
+        orders_by_id = {order["order_id"]: order for order in orders}
+        latencies, slippages, limit_fills = [], [], 0
+        for fill in fills:
+            order = orders_by_id.get(fill["order_id"])
+            if not order:
+                continue
+            if fill["at"] and order["created_at"]:
+                latencies.append(max(0.0, fill["at"] - order["created_at"]))
+            if order.get("price") is not None:
+                limit_fills += 1
+                sign = 1 if fill["direction"] == "LONG" else -1
+                slippages.append((fill["price"] - order["price"]) * sign)  # 正值表示比限价更差
+        submitted = [order for order in orders if not (order.get("risk_result") and not order["risk_result"].get("allowed"))]
+        quality = {
+            "submitted": len(submitted),
+            "filled": sum(1 for order in submitted if order["status"] == "FILLED"),
+            "partial": sum(1 for order in submitted if order["status"] == "PARTIAL"),
+            "rejected": sum(1 for order in submitted if order["status"] == "REJECTED"),
+            "cancelled": sum(1 for order in submitted if order["status"] == "CANCELLED"),
+            "fill_rate": (sum(1 for order in submitted if order["status"] == "FILLED") / len(submitted)) if submitted else None,
+            "avg_latency_seconds": (sum(latencies) / len(latencies)) if latencies else None,
+            "max_latency_seconds": max(latencies) if latencies else None,
+            "avg_slippage": (sum(slippages) / len(slippages)) if slippages else None,
+            "limit_fills": limit_fills, "market_fills": len(fills) - limit_fills,
+        }
         realized = None
         if date_text == today:
             account = self._safe(self._gateway.account)
@@ -615,11 +790,18 @@ class ExecutionService:
             "realized_note": ("当日实现盈亏按当前通道账户口径（模拟：自当日首次读取起；CTP：柜台 close_profit）"
                               if realized is not None else "历史日期的实现盈亏未留档，只展示成交与委托统计"),
             "by_symbol": sorted(by_symbol.values(), key=lambda row: -row["notional"]),
+            "quality": quality,
             "events": [{"at": e["at"], "kind": e["kind"], "severity": e["severity"], "message": e["message"]}
                        for e in events if e["severity"] != "info"][:50],
         }
         report["markdown"] = _report_markdown(report)
         return {"report": report}
+
+
+def _target_volume(value) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or int(value) != value or not 0 <= value <= 100000:
+        raise ExecutionError("BAD_REQUEST", "目标手数必须是 0 到 100000 的整数。")
+    return int(value)
 
 
 def _query_str(query: dict, key: str) -> str:
@@ -659,6 +841,14 @@ def _report_markdown(report: dict) -> str:
              f"- 成交 {report['fills_total']} 笔，共 {report['fill_volume']} 手，成交名义金额 {report['turnover']:,.0f}",
              f"- 实现盈亏：{report['realized_pnl']:,.2f}" if report["realized_pnl"] is not None else "- 实现盈亏：未留档",
              f"  （{report['realized_note']}）", ""]
+    quality = report.get("quality") or {}
+    if quality.get("submitted"):
+        fill_rate = f"{quality['fill_rate'] * 100:.0f}%" if quality.get("fill_rate") is not None else "--"
+        latency = f"{quality['avg_latency_seconds']:.2f}s（最长 {quality['max_latency_seconds']:.2f}s）" if quality.get("avg_latency_seconds") is not None else "--"
+        slippage = f"{quality['avg_slippage']:+.2f}" if quality.get("avg_slippage") is not None else "--"
+        lines += ["## 执行质量", f"- 已发送 {quality['submitted']} 笔：全部成交 {quality['filled']}、部分 {quality['partial']}、"
+                  f"拒绝 {quality['rejected']}、撤单 {quality['cancelled']}，成交率 {fill_rate}",
+                  f"- 成交等待：平均 {latency}；限价单相对限价的平均偏差 {slippage}（正值更差）", ""]
     if report["by_symbol"]:
         lines += ["| 合约 | 成交笔数 | 买入手数 | 卖出手数 | 开仓手数 | 平仓手数 | 名义金额 |", "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
         for row in report["by_symbol"]:

@@ -3349,3 +3349,17 @@ body.sidebar-collapsed .data-source-note { justify-content: center; padding: 10p
   .futures-risk-gauges, .futures-limits, .futures-detail-grid, .ops-health-grid { grid-template-columns: 1fr; }
   .futures-report-grid { grid-template-columns: 1fr 1fr; }
 }
+
+/* ---------- 调仓计划 / 备份 / 告警 / 角标（2026-10-31） ---------- */
+.futures-plan-targets { width: 100%; min-width: 0; margin: 12px 0 6px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text); background: #fff; resize: vertical; }
+#futures-plan-note:empty { display: none; }
+.futures-plan-risk[data-allowed="true"] { color: var(--down); }
+.futures-plan-risk[data-allowed="false"] { color: var(--up); }
+.ops-data, .ops-backups, .ops-alerts { padding-top: 20px; border-top: 1px solid var(--line); margin-bottom: 24px; }
+.ops-data .ops-health-grid { margin: 14px 0 0; }
+.ops-backups .table-scroll { margin-top: 12px; }
+.ops-backups-table { min-width: 640px; }
+.ops-alerts-form { margin-top: 12px; }
+.nav-badge { margin-left: auto; min-width: 20px; padding: 1px 6px; border-radius: 999px; font-size: 11px; font-weight: 700; text-align: center; color: #fff; background: var(--amber); }
+.nav-badge[data-severity="critical"] { background: var(--up); }
+.sidebar-collapsed .nav-badge { position: absolute; right: 6px; top: 6px; margin: 0; }

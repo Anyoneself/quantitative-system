@@ -54,6 +54,25 @@ function setupSidebar() {
   window.addEventListener("resize", () => {
     if (sidebarRegime?.available) drawNavSparkline(sidebarRegime);
   });
+  pollAlertBadge();
+  window.setInterval(pollAlertBadge, 30000);
+}
+
+// 导航上的未确认事件角标：只读轮询执行层事件计数，不触发任何交易。
+async function pollAlertBadge() {
+  const badge = document.querySelector("#nav-alert-badge");
+  if (!badge) return;
+  try {
+    const response = await fetch("/api/execution/alerts/summary", { cache: "no-store", headers: { Accept: "application/json" } });
+    const payload = await response.json();
+    const counts = payload?.counts || {};
+    const total = (counts.unacknowledged_critical || 0) + (counts.unacknowledged_warning || 0);
+    badge.textContent = total > 99 ? "99+" : String(total);
+    badge.dataset.severity = counts.unacknowledged_critical ? "critical" : "warning";
+    badge.classList.toggle("hidden", total === 0);
+  } catch (error) {
+    badge.classList.add("hidden");
+  }
 }
 
 function setSidebarCollapsed(collapsed, persist = true) {

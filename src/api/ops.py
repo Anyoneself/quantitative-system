@@ -2,10 +2,13 @@
 后台观察、市场环境缓存与同花顺只读桥，而不是只看网页能否打开。只读，不触发任何任务。"""
 from __future__ import annotations
 
+import os
+import shutil
 import sqlite3
 from datetime import datetime, timezone
+from pathlib import Path
 
-from storage.connection import connect_database
+from storage.connection import connect_database, resolve_database_path
 
 STATE_ORDER = {"ok": 0, "unknown": 1, "warning": 2, "critical": 3}
 
@@ -18,6 +21,10 @@ def build_ops_health(server) -> dict:
     items = [_check_database()]
     service = getattr(server, "execution_service", None)
     items.extend(_check_execution(service))
+    items.append(_check_execution_scheduler(getattr(server, "execution_scheduler", None)))
+    items.append(_check_alerts(service))
+    items.append(_check_backups())
+    items.append(_check_capacity())
     items.append(_check_scheduler(getattr(server, "daily_scan_scheduler", None)))
     items.append(_check_research(getattr(server, "research_workbench", None)))
     items.append(_check_observers())
@@ -173,3 +180,184 @@ def _check_bridge(bridge) -> dict:
     if age is not None and age >= 60:
         return _item("desktop_bridge", "同花顺只读桥", "warning", f"快照已过期 {int(age)} 秒", {"captured_at": captured})
     return _item("desktop_bridge", "同花顺只读桥", "ok", f"快照 {captured}", {"captured_at": captured})
+
+
+def _check_execution_scheduler(scheduler) -> dict:
+    if scheduler is None:
+        return _item("execution_scheduler", "交易时段调度", "unknown", "未启动（EXECUTION_SCHEDULER=0 或非 Web 进程）")
+    status = scheduler.status()
+    if not status["alive"]:
+        return _item("execution_scheduler", "交易时段调度", "critical", "线程已退出", status)
+    failed = [run for run in status["runs"].values() if not run.get("ok")]
+    if failed or status["last_error"]:
+        return _item("execution_scheduler", "交易时段调度", "warning", f"最近失败：{status['last_error'][:160]}", status)
+    done = [f"{run['label']} {run['at']}" for run in status["runs"].values() if run.get("ok")]
+    return _item("execution_scheduler", "交易时段调度", "ok",
+                 ("今日已完成：" + "；".join(done)) if done else "运行中；盘前 08:45 对账、15:30 日报归档、16:00 备份", status)
+
+
+def _check_alerts(service) -> dict:
+    if service is None:
+        return _item("alerts", "告警推送", "unknown", "执行服务未初始化")
+    data = service.alerts()
+    settings, status = data["alerts"], data["status"]
+    if not settings.get("enabled"):
+        return _item("alerts", "告警推送", "unknown", "未启用 webhook 推送；事件仍在页面内可见", data)
+    if status.get("last_error"):
+        return _item("alerts", "告警推送", "warning", f"最近推送失败：{status['last_error']}（成功 {status['delivered']} / 失败 {status['failed']}）", data)
+    return _item("alerts", "告警推送", "ok", f"已启用（≥{settings['min_severity']}），成功 {status['delivered']} 次", data)
+
+
+def _check_backups() -> dict:
+    try:
+        from storage.backup import list_backups
+        backups = list_backups()
+    except Exception as exc:  # noqa: BLE001
+        return _item("backups", "数据库备份", "warning", f"无法读取备份目录：{exc}")
+    if not backups:
+        return _item("backups", "数据库备份", "warning", "尚无备份；可在运行与风险页立即备份，调度器每日 16:00 自动备份")
+    latest = backups[0]
+    try:
+        age_hours = (datetime.now(timezone.utc) - datetime.fromisoformat(latest["created_at"])).total_seconds() / 3600
+    except (TypeError, ValueError):
+        age_hours = None
+    verified = "已演练" if latest.get("verified_at") else "未演练"
+    if age_hours is not None and age_hours > 48:
+        return _item("backups", "数据库备份", "warning", f"最近备份已超过 {int(age_hours)} 小时（{latest['name']}，{verified}）", latest)
+    return _item("backups", "数据库备份", "ok", f"{latest['created_at'][:16]} · {latest['size'] // 1024} KB · 完整性 {latest['integrity']} · {verified}", latest)
+
+
+def _check_capacity() -> dict:
+    db_path = resolve_database_path()
+    data_dir = Path("data")
+    db_size = db_path.stat().st_size if db_path.exists() else 0
+    data_size = _dir_size(data_dir)
+    try:
+        usage = shutil.disk_usage(data_dir if data_dir.exists() else Path("."))
+        free_gb = usage.free / 1e9
+    except OSError:
+        free_gb = None
+    detail = {"database_bytes": db_size, "data_bytes": data_size, "free_bytes": None if free_gb is None else int(free_gb * 1e9)}
+    summary = f"数据库 {db_size / 1e6:.1f} MB，data/ 共 {data_size / 1e6:.0f} MB，磁盘可用 {'--' if free_gb is None else f'{free_gb:.1f} GB'}"
+    if free_gb is not None and free_gb < 2:
+        return _item("capacity", "存储容量", "critical", summary + "；磁盘不足，关键写入可能失败", detail)
+    if (free_gb is not None and free_gb < 10) or db_size > 2e9:
+        return _item("capacity", "存储容量", "warning", summary, detail)
+    return _item("capacity", "存储容量", "ok", summary, detail)
+
+
+def _dir_size(path: Path) -> int:
+    total = 0
+    if not path.exists():
+        return 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += (Path(root) / name).stat().st_size
+            except OSError:
+                continue
+    return total
+
+
+# ---------- 数据健康（DATA-06） ----------
+def build_data_health() -> dict:
+    items = [_data_bars(), _data_scans(), _data_regime(), _data_raw(), _data_industries(), _data_paper()]
+    overall = max((item["state"] for item in items), key=lambda state: STATE_ORDER.get(state, 1))
+    return {"ok": True, "checked_at": datetime.now(timezone.utc).isoformat(), "overall": overall, "items": items}
+
+
+def _data_bars() -> dict:
+    try:
+        connection = connect_database()
+        try:
+            row = connection.execute(
+                "SELECT COUNT(*) AS n, COUNT(DISTINCT symbol) AS symbols, MIN(trade_date) AS first, MAX(trade_date) AS last FROM daily_bars"
+            ).fetchone()
+            instruments = connection.execute("SELECT COUNT(*) AS n FROM instruments").fetchone()["n"]
+        finally:
+            connection.close()
+    except sqlite3.Error as exc:
+        return _item("daily_bars", "本地日线库", "critical", f"读取失败：{exc}")
+    if not row["n"]:
+        return _item("daily_bars", "本地日线库", "unknown", f"尚无日线；证券目录 {instruments} 条（分析默认直接读取公开行情）")
+    state = "ok"
+    try:
+        age = (datetime.now(timezone.utc).date() - datetime.strptime(row["last"], "%Y-%m-%d").date()).days
+        if age > 7:
+            state = "warning"
+    except (TypeError, ValueError):
+        age = None
+    return _item("daily_bars", "本地日线库", state,
+                 f"{row['symbols']} 只证券 {row['n']} 条日线，{row['first']} 至 {row['last']}" + (f"（距今 {age} 天）" if age is not None else ""),
+                 {"bars": row["n"], "symbols": row["symbols"], "first": row["first"], "last": row["last"], "instruments": instruments})
+
+
+def _data_scans() -> dict:
+    root = Path(os.getenv("MARKET_SCAN_ARCHIVE_DIR") or "data/app/market_scans")
+    if not root.exists():
+        return _item("market_scans", "榜单归档", "unknown", "尚无榜单归档目录")
+    pools = {}
+    for pool_dir in sorted(root.iterdir()):
+        if pool_dir.is_dir():
+            dates = sorted(p.stem for p in pool_dir.glob("*.json"))
+            if dates:
+                pools[pool_dir.name] = {"count": len(dates), "latest": dates[-1]}
+    if not pools:
+        return _item("market_scans", "榜单归档", "unknown", "尚无归档结果")
+    latest = max(info["latest"] for info in pools.values())
+    today = datetime.now(timezone.utc).date().isoformat()
+    state = "ok" if latest >= today else "warning"
+    summary = "；".join(f"{pool} {info['count']} 份，最新 {info['latest']}" for pool, info in pools.items())
+    return _item("market_scans", "榜单归档", state, summary, pools)
+
+
+def _data_regime() -> dict:
+    try:
+        from analysis.regime import cached_market_regime, market_regime_error
+        regime = cached_market_regime()
+        error = market_regime_error()
+    except Exception as exc:  # noqa: BLE001
+        return _item("regime", "市场环境数据", "warning", f"读取失败：{exc}")
+    if regime is None:
+        return _item("regime", "市场环境数据", "warning" if error else "unknown", f"缓存为空{('：' + error) if error else ''}")
+    return _item("regime", "市场环境数据", "ok", f"沪深300 截至 {regime.as_of}，{regime.code}（缓存 15 分钟）")
+
+
+def _data_raw() -> dict:
+    root = Path(os.getenv("PUBLIC_DATA_RAW_DIR") or "data/raw/http")
+    if not root.exists():
+        return _item("raw_http", "原始行情归档", "unknown", "尚无原始响应归档")
+    size = _dir_size(root)
+    latest = 0.0
+    files = 0
+    for dirpath, _dirs, names in os.walk(root):
+        for name in names:
+            files += 1
+            try:
+                latest = max(latest, (Path(dirpath) / name).stat().st_mtime)
+            except OSError:
+                continue
+    when = datetime.fromtimestamp(latest).strftime("%Y-%m-%d %H:%M") if latest else "--"
+    return _item("raw_http", "原始行情归档", "ok", f"{files} 个文件，{size / 1e6:.0f} MB，最近写入 {when}", {"files": files, "bytes": size})
+
+
+def _data_industries() -> dict:
+    path = Path("data/cache/industries.json")
+    if not path.exists():
+        return _item("industries", "行业分类缓存", "unknown", "尚未缓存")
+    age_days = (datetime.now(timezone.utc).timestamp() - path.stat().st_mtime) / 86400
+    return _item("industries", "行业分类缓存", "ok" if age_days < 30 else "warning",
+                 f"更新于 {datetime.fromtimestamp(path.stat().st_mtime).strftime('%Y-%m-%d')}（{int(age_days)} 天前）")
+
+
+def _data_paper() -> dict:
+    try:
+        from research.paper import list_sessions
+        sessions = list_sessions()
+    except Exception as exc:  # noqa: BLE001
+        return _item("paper", "前向模拟会话", "warning", f"读取失败：{str(exc)[:120]}")
+    if not sessions:
+        return _item("paper", "前向模拟会话", "unknown", "没有前向模拟会话")
+    errors = [s for s in sessions if s.get("error")]
+    return _item("paper", "前向模拟会话", "warning" if errors else "ok",
+                 f"{len(sessions)} 个会话，{len(errors)} 个有错误记录", {"sessions": len(sessions), "errors": len(errors)})

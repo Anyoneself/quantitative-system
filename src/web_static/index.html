@@ -8,7 +8,7 @@
       content="QuantLab 提供账户总览、股票买入候选和持仓卖出建议。"
     />
     <title>QuantLab · 量化投资工作台</title>
-    <link rel="stylesheet" href="/styles.css?v=20261031-ops" />
+    <link rel="stylesheet" href="/styles.css?v=20261031-ops2" />
   </head>
   <body>
     <div class="app-shell">
@@ -46,6 +46,7 @@
             <button class="nav-item active" type="button" data-page="overview" title="总览">
               <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11.5 12 4l9 7.5"/><path d="M5 10v10h14V10"/><path d="M10 20v-6h4v6"/></svg></span>
               <span class="nav-label">总览</span>
+              <span class="nav-badge hidden" id="nav-alert-badge" title="未确认的风险与异常事件"></span>
               <span class="nav-caret" aria-hidden="true"></span>
             </button>
             <div class="nav-sub">
@@ -186,6 +187,37 @@
                 <button id="ops-refresh" class="secondary-button" type="button">重新检查</button>
               </section>
               <div id="ops-health-grid" class="ops-health-grid"></div>
+              <section class="ops-data" aria-label="数据健康">
+                <div class="ops-events-head">
+                  <div><h2>数据健康</h2><p class="client-boundary">本地日线、榜单归档、市场环境、原始响应、行业缓存与前向模拟会话的覆盖范围与最新时点；缓存与历史数据明确标识。</p></div>
+                  <button id="ops-data-refresh" class="secondary-button" type="button">重新检查</button>
+                </div>
+                <div id="ops-data-grid" class="ops-health-grid"></div>
+              </section>
+              <section class="ops-backups" aria-label="备份与恢复演练">
+                <div class="ops-events-head">
+                  <div><h2>备份与恢复演练</h2><p class="client-boundary">用 SQLite 在线备份生成一致副本并做完整性检查；“演练”以只读方式再次校验副本可打开、哈希一致。异机副本请自行同步 data/backups。</p></div>
+                  <div class="trade-fill-actions">
+                    <button id="ops-backup-now" class="secondary-button" type="button">立即备份</button>
+                    <button id="ops-scheduler-run" class="text-button" type="button">运行到期的调度任务</button>
+                  </div>
+                </div>
+                <div class="table-scroll"><table class="data-table ops-backups-table">
+                  <thead><tr><th>时间</th><th>文件</th><th>大小</th><th>完整性</th><th>演练</th><th>操作</th></tr></thead>
+                  <tbody id="ops-backups"></tbody>
+                </table></div>
+              </section>
+              <section class="ops-alerts" aria-label="告警推送">
+                <div class="ops-events-head">
+                  <div><h2>告警推送</h2><p class="client-boundary">把达到等级的事件以 JSON POST 到你的 webhook（如企业微信/飞书机器人代理）；5 分钟内同类同文告警去重。未启用时事件只在页面内展示。</p></div>
+                </div>
+                <form id="ops-alerts-form" class="futures-limits ops-alerts-form">
+                  <label class="client-auto futures-limits-check"><input id="alerts-enabled" type="checkbox" /> 启用推送</label>
+                  <label><span>Webhook 地址</span><input id="alerts-url" type="url" maxlength="500" placeholder="https://..." /></label>
+                  <label><span>最低等级</span><select id="alerts-severity"><option value="info">信息</option><option value="warning" selected>警告</option><option value="critical">严重</option></select></label>
+                  <div class="trade-fill-actions futures-limits-actions"><button class="primary-button" type="submit">保存推送设置</button><span id="alerts-status" class="client-boundary"></span></div>
+                </form>
+              </section>
               <section class="ops-events" aria-label="风险与异常事件">
                 <div class="ops-events-head">
                   <div><h2>风险与异常事件</h2><p class="client-boundary">风控拒绝、结果未知、通道切换、暂停与恢复等执行层事件；确认只表示已有人处理，不改变委托状态。</p></div>
@@ -935,6 +967,21 @@
                   <div><h3>事件</h3><ul id="futures-detail-events" class="futures-detail-list"></ul></div>
                 </div>
               </section>
+              <section class="trade-holdings" aria-label="调仓计划">
+                <div class="futures-risk-head">
+                  <div><h2>调仓计划</h2><p class="client-boundary">填写目标持仓（每行：合约 多头手数 空头手数 [限价]），系统按当前持仓算差额，先平后开，并对每步做只读风控预检；提交时逐笔确认并重新检查。</p></div>
+                  <form id="futures-plan-form" class="futures-inline-form">
+                    <button class="secondary-button" type="submit">生成计划</button>
+                    <button id="futures-plan-submit" class="primary-button" type="button" disabled>提交通过的步骤</button>
+                  </form>
+                </div>
+                <textarea id="futures-plan-targets" class="futures-plan-targets" rows="3" placeholder="rb2601 2 0 3200&#10;hc2601 0 1"></textarea>
+                <p id="futures-plan-note" class="client-boundary"></p>
+                <div class="table-scroll"><table class="data-table">
+                  <thead><tr><th>#</th><th>合约</th><th>当前多/空</th><th>目标多/空</th><th>动作</th><th>手数</th><th>价格</th><th>预检</th></tr></thead>
+                  <tbody id="futures-plan-steps"><tr><td colspan="8" class="futures-empty">尚未生成计划</td></tr></tbody>
+                </table></div>
+              </section>
               <section class="trade-holdings" aria-label="委托档案">
                 <div class="futures-risk-head">
                   <div><h2>委托档案</h2><p class="client-boundary">按日期与状态查询持久化的委托记录，含风控拒绝与结果未知的委托；重启后仍可查。</p></div>
@@ -1641,7 +1688,7 @@
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
     <script src="/app.js?v=20261030-fill"></script>
     <script src="/insight.js?v=20261030-insight"></script>
-    <script src="/sidebar.js?v=20261031-ops"></script>
+    <script src="/sidebar.js?v=20261031-ops2"></script>
     <script src="/client.js"></script>
     <script src="/trade.js"></script>
     <script src="/futures.js"></script>
