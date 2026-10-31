@@ -113,7 +113,9 @@ class ExecutionScheduler(threading.Thread):
         self._report_dir.mkdir(parents=True, exist_ok=True)
         (self._report_dir / f"{today}.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         (self._report_dir / f"{today}.md").write_text(report["markdown"], encoding="utf-8")
-        return {"path": str(self._report_dir / f"{today}.md"), "orders": report["orders_total"], "fills": report["fills_total"]}
+        snapshot = self._service.record_account_snapshot(source="scheduled")["snapshot"]
+        return {"path": str(self._report_dir / f"{today}.md"), "orders": report["orders_total"], "fills": report["fills_total"],
+                "balance": snapshot["balance"]}
 
     def _task_daily_backup(self) -> dict:
         from storage.backup import create_backup

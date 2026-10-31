@@ -8,7 +8,7 @@
       content="QuantLab 提供账户总览、股票买入候选和持仓卖出建议。"
     />
     <title>QuantLab · 量化投资工作台</title>
-    <link rel="stylesheet" href="/styles.css?v=20261031-ops4" />
+    <link rel="stylesheet" href="/styles.css?v=20261031-ops5" />
   </head>
   <body>
     <div class="app-shell">
@@ -869,6 +869,7 @@
                 <div class="futures-channel-state"><span class="status-dot" id="futures-channel-dot" data-live="false"></span><div><strong id="futures-channel-name">本地模拟执行器</strong><small id="futures-channel-detail">不发送真实委托</small></div></div>
                 <form id="futures-connect-form" class="futures-channel-actions">
                   <label><span>CTP 网关地址（sidecar）</span><input id="futures-gateway-url" type="url" value="http://127.0.0.1:8765" /></label>
+                  <label id="futures-token-wrap" class="hidden"><span>操作令牌</span><input id="futures-token" type="password" autocomplete="off" placeholder="EXECUTION_OPERATOR_TOKEN" /></label>
                   <button id="futures-connect" class="secondary-button" type="submit">连接 CTP 网关</button>
                   <button id="futures-disconnect" class="secondary-button" type="button" disabled>回到本地模拟</button>
                 </form>
@@ -1005,6 +1006,34 @@
                   <tbody id="futures-strategies"><tr><td colspan="10" class="futures-empty">正在读取...</td></tr></tbody>
                 </table></div>
               </section>
+              <section class="trade-holdings" aria-label="信号">
+                <div class="futures-risk-head">
+                  <div><h2>信号</h2><p class="client-boundary">统一策略输出：目标仓位、原因、数据时点与有效期。信号不直接触达通道，只能按信号生成调仓计划再经风控逐笔提交；外部研究进程也可 POST /api/execution/signals 登记。</p></div>
+                  <div class="trade-fill-actions">
+                    <button id="futures-signal-new" class="secondary-button" type="button">登记信号</button>
+                    <button id="futures-signals-plan" class="secondary-button" type="button" disabled>按选中信号生成计划</button>
+                    <button id="futures-signals-cancel" class="text-button" type="button" disabled>取消选中信号</button>
+                  </div>
+                </div>
+                <form id="futures-signal-form" class="futures-limits hidden">
+                  <label><span>归属策略</span><select id="signal-strategy"><option value="">手工（不归属策略）</option></select></label>
+                  <label><span>合约</span><input id="signal-symbol" maxlength="32" required /></label>
+                  <label><span>目标多头（手）</span><input id="signal-long" type="number" min="0" max="100000" step="1" value="0" required /></label>
+                  <label><span>目标空头（手）</span><input id="signal-short" type="number" min="0" max="100000" step="1" value="0" required /></label>
+                  <label><span>限价（留空按市价/标记价）</span><input id="signal-price" type="number" min="0.01" step="0.01" /></label>
+                  <label><span>有效期（分钟）</span><input id="signal-valid" type="number" min="1" max="10080" step="1" value="240" /></label>
+                  <label><span>数据时点</span><input id="signal-asof" maxlength="40" placeholder="2026-10-31 15:00" /></label>
+                  <label><span>原因</span><input id="signal-reason" maxlength="300" required placeholder="例如：20 日均线上穿，成交量放大" /></label>
+                  <div class="trade-fill-actions futures-limits-actions">
+                    <button class="primary-button" type="submit">登记</button>
+                    <button id="futures-signal-cancel" class="secondary-button" type="button">取消</button>
+                  </div>
+                </form>
+                <div class="table-scroll"><table class="data-table">
+                  <thead><tr><th></th><th>时间</th><th>策略</th><th>合约</th><th>目标多/空</th><th>限价</th><th>原因</th><th>数据时点</th><th>有效至</th><th>状态</th></tr></thead>
+                  <tbody id="futures-signals"><tr><td colspan="10" class="futures-empty">正在读取...</td></tr></tbody>
+                </table></div>
+              </section>
               <section class="trade-holdings" aria-label="调仓计划">
                 <div class="futures-risk-head">
                   <div><h2>调仓计划</h2><p class="client-boundary">填写目标持仓（每行：合约 多头手数 空头手数 [限价]），系统按当前持仓算差额，先平后开，并对每步做只读风控预检；提交时逐笔确认并重新检查。</p></div>
@@ -1048,6 +1077,31 @@
                   </form>
                 </div>
                 <div id="futures-report" class="futures-report hidden"></div>
+              </section>
+              <section class="trade-holdings" aria-label="账户日终记录">
+                <div class="futures-risk-head">
+                  <div><h2>账户日终记录</h2><p class="client-boundary">每个交易日收盘后调度器记录通道账户的权益、可用、占用与当日实现盈亏，也可手动记录；出入金与费用口径以柜台为准。</p></div>
+                  <button id="futures-snapshot-now" class="secondary-button" type="button">记录当前</button>
+                </div>
+                <div class="table-scroll"><table class="data-table">
+                  <thead><tr><th>日期</th><th>权益</th><th>较前日</th><th>可用</th><th>占用保证金</th><th>当日实现盈亏</th><th>持仓合约数</th><th>来源</th></tr></thead>
+                  <tbody id="futures-account-history"><tr><td colspan="8" class="futures-empty">正在读取...</td></tr></tbody>
+                </table></div>
+              </section>
+              <section class="trade-holdings" aria-label="合约规格">
+                <div class="futures-risk-head">
+                  <div><h2>合约规格</h2><p class="client-boundary">内置乘数与保证金率为常见近似值，用于模拟撮合与保证金估算，可按品种前缀或合约覆盖；真实通道以柜台参数为准。</p></div>
+                  <form id="futures-contract-form" class="futures-inline-form">
+                    <input id="contract-key" maxlength="32" placeholder="品种/合约，如 rb" aria-label="品种或合约" required />
+                    <input id="contract-multiplier" type="number" min="0.0001" step="any" placeholder="乘数" aria-label="乘数" required />
+                    <input id="contract-margin" type="number" min="0.0001" max="1" step="any" placeholder="保证金率" aria-label="保证金率" required />
+                    <button class="secondary-button" type="submit">保存覆盖</button>
+                  </form>
+                </div>
+                <div class="table-scroll"><table class="data-table">
+                  <thead><tr><th>品种/合约</th><th>乘数</th><th>保证金率</th><th>来源</th><th>操作</th></tr></thead>
+                  <tbody id="futures-contracts"><tr><td colspan="5" class="futures-empty">正在读取...</td></tr></tbody>
+                </table></div>
               </section>
             </section>
           </section>

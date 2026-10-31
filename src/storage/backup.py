@@ -50,10 +50,30 @@ def create_backup(*, retention: int = DEFAULT_RETENTION, reason: str = "manual")
         "created_at": datetime.now(timezone.utc).isoformat(), "integrity": integrity, "reason": reason,
         "source": str(resolve_database_path()), "verified_at": None,
     }
+    record["mirror"] = _mirror(target, record)
     (target_dir / f"{name}.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
     removed = _apply_retention(target_dir, retention)
     record["removed"] = removed
     return record
+
+
+def _mirror(target: Path, record: dict) -> dict | None:
+    """异机副本：把备份复制到 QUANT_BACKUP_MIRROR_DIR（如挂载的网络盘 / 同步目录）并校验哈希。未配置则跳过。"""
+    import shutil
+    mirror_dir = os.getenv("QUANT_BACKUP_MIRROR_DIR", "").strip()
+    if not mirror_dir:
+        return None
+    try:
+        destination = Path(mirror_dir)
+        destination.mkdir(parents=True, exist_ok=True)
+        copied = destination / target.name
+        shutil.copy2(target, copied)
+        ok = _sha256(copied) == record["sha256"]
+        (destination / f"{target.name}.json").write_text(json.dumps({**record, "mirror": None}, ensure_ascii=False, indent=2),
+                                                         encoding="utf-8")
+        return {"path": str(copied), "ok": ok, "error": None if ok else "镜像副本哈希不一致"}
+    except OSError as exc:
+        return {"path": mirror_dir, "ok": False, "error": str(exc)}
 
 
 def list_backups() -> list[dict]:

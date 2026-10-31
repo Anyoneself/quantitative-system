@@ -187,7 +187,9 @@ def _quote(symbol: str) -> dict:
     api.wait_update(deadline=time.time() + 3)  # 首次订阅后等一拍，拿到有效行情
     return {"symbol": symbol, "last_price": _num(quote.last_price), "bid": _num(quote.bid_price1),
             "ask": _num(quote.ask_price1), "upper_limit": _num(quote.upper_limit), "lower_limit": _num(quote.lower_limit),
-            "datetime": quote.datetime, "volume": _num(quote.volume)}
+            "datetime": quote.datetime, "volume": _num(quote.volume),
+            "volume_multiple": _num(getattr(quote, "volume_multiple", None)),
+            "price_tick": _num(getattr(quote, "price_tick", None))}
 
 
 def _snapshot() -> dict:

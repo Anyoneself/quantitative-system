@@ -290,6 +290,46 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
             """,
         ),
     ),
+    (
+        9,
+        (
+            # 统一策略输出：信号（目标仓位、原因、数据时点、有效期）与账户日终记录（STR-03 / ACC-06）。
+            """
+            CREATE TABLE execution_signals (
+                id TEXT PRIMARY KEY,
+                strategy_id TEXT,
+                symbol TEXT NOT NULL,
+                target_long INTEGER NOT NULL CHECK (target_long >= 0),
+                target_short INTEGER NOT NULL CHECK (target_short >= 0),
+                price REAL,
+                reason TEXT NOT NULL DEFAULT '',
+                data_as_of TEXT NOT NULL DEFAULT '',
+                valid_until REAL,
+                status TEXT NOT NULL CHECK (status IN ('NEW', 'PLANNED', 'EXECUTED', 'EXPIRED', 'CANCELLED')),
+                source TEXT NOT NULL DEFAULT 'manual',
+                plan TEXT,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """,
+            "CREATE INDEX execution_signals_created_idx ON execution_signals(created_at)",
+            """
+            CREATE TABLE execution_account_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                date TEXT NOT NULL,
+                gateway TEXT NOT NULL,
+                balance REAL NOT NULL,
+                available REAL NOT NULL,
+                margin REAL NOT NULL,
+                realized_pnl REAL NOT NULL,
+                positions TEXT NOT NULL,
+                source TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                UNIQUE (date, gateway)
+            )
+            """,
+        ),
+    ),
 )
 
 

@@ -3375,3 +3375,7 @@ body.sidebar-collapsed .data-source-note { justify-content: center; padding: 10p
 .futures-symbol-row .secondary-button { min-height: 42px; white-space: nowrap; }
 #futures-quote-line:empty, #futures-budget-summary:empty { display: none; }
 #futures-budget-summary[data-tone="error"] { color: var(--up); }
+
+/* ---------- 信号 / 操作令牌 ---------- */
+#futures-signals input[type="checkbox"] { width: 16px; height: 16px; }
+#futures-token-wrap input { min-width: 180px; }

@@ -342,3 +342,94 @@ def _strategy_from_row(row: sqlite3.Row) -> dict:
     data = dict(row)
     data["symbols"] = json.loads(data.get("symbols") or "[]")
     return data
+
+
+# ---------- 信号（STR-03）与账户日终记录（ACC-06） ----------
+SIGNAL_STATUSES = ("NEW", "PLANNED", "EXECUTED", "EXPIRED", "CANCELLED")
+SIGNAL_COLUMNS = ("id", "strategy_id", "symbol", "target_long", "target_short", "price", "reason", "data_as_of",
+                  "valid_until", "status", "source", "plan", "created_at", "updated_at")
+
+
+def insert_signal(connection: sqlite3.Connection, record: dict) -> dict:
+    row = {key: record.get(key) for key in SIGNAL_COLUMNS}
+    row["plan"] = json.dumps(row["plan"], ensure_ascii=False) if row.get("plan") is not None else None
+    connection.execute(
+        f"INSERT INTO execution_signals({', '.join(SIGNAL_COLUMNS)}) VALUES ({', '.join(':' + k for k in SIGNAL_COLUMNS)})", row)
+    return get_signal(connection, record["id"])
+
+
+def get_signal(connection: sqlite3.Connection, signal_id: str) -> dict | None:
+    row = connection.execute("SELECT * FROM execution_signals WHERE id = ?", (signal_id,)).fetchone()
+    return _signal_from_row(row) if row else None
+
+
+def list_signals(connection: sqlite3.Connection, *, limit: int = 100, status: str | None = None,
+                 strategy_id: str | None = None) -> list[dict]:
+    clauses, params = [], []
+    if status:
+        clauses.append("status = ?")
+        params.append(status)
+    if strategy_id:
+        clauses.append("strategy_id = ?")
+        params.append(strategy_id)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = connection.execute(
+        f"SELECT * FROM execution_signals {where} ORDER BY created_at DESC LIMIT ?", (*params, int(limit))).fetchall()
+    return [_signal_from_row(row) for row in rows]
+
+
+def update_signal(connection: sqlite3.Connection, signal_id: str, *, status: str | None = None, plan: dict | None = None,
+                  now: float) -> dict | None:
+    if status is not None and status not in SIGNAL_STATUSES:
+        raise ValueError("信号状态非法。")
+    sets, params = ["updated_at = ?"], [now]
+    if status is not None:
+        sets.append("status = ?")
+        params.append(status)
+    if plan is not None:
+        sets.append("plan = ?")
+        params.append(json.dumps(plan, ensure_ascii=False))
+    params.append(signal_id)
+    connection.execute(f"UPDATE execution_signals SET {', '.join(sets)} WHERE id = ?", params)
+    return get_signal(connection, signal_id)
+
+
+def expire_signals(connection: sqlite3.Connection, now: float) -> int:
+    cursor = connection.execute(
+        "UPDATE execution_signals SET status = 'EXPIRED', updated_at = ? WHERE status = 'NEW' AND valid_until IS NOT NULL AND valid_until < ?",
+        (now, now))
+    return cursor.rowcount
+
+
+def upsert_account_snapshot(connection: sqlite3.Connection, record: dict) -> None:
+    connection.execute(
+        """
+        INSERT INTO execution_account_snapshots(date, gateway, balance, available, margin, realized_pnl, positions, source, created_at)
+        VALUES (:date, :gateway, :balance, :available, :margin, :realized_pnl, :positions, :source, :created_at)
+        ON CONFLICT(date, gateway) DO UPDATE SET balance = excluded.balance, available = excluded.available,
+            margin = excluded.margin, realized_pnl = excluded.realized_pnl, positions = excluded.positions,
+            source = excluded.source, created_at = excluded.created_at
+        """,
+        {**record, "positions": json.dumps(record["positions"], ensure_ascii=False)},
+    )
+
+
+def list_account_snapshots(connection: sqlite3.Connection, *, gateway: str | None = None, limit: int = 90) -> list[dict]:
+    clause, params = "", []
+    if gateway:
+        clause = "WHERE gateway = ?"
+        params.append(gateway)
+    rows = connection.execute(
+        f"SELECT * FROM execution_account_snapshots {clause} ORDER BY date DESC LIMIT ?", (*params, int(limit))).fetchall()
+    items = []
+    for row in rows:
+        data = dict(row)
+        data["positions"] = json.loads(data["positions"] or "[]")
+        items.append(data)
+    return items
+
+
+def _signal_from_row(row: sqlite3.Row) -> dict:
+    data = dict(row)
+    data["plan"] = json.loads(data["plan"]) if data.get("plan") else None
+    return data

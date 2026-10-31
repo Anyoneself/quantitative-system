@@ -24,8 +24,9 @@ DEFAULT_SPEC = {"multiplier": 10.0, "margin_rate": 0.10}
 
 
 def _product(symbol: str) -> str:
-    # 合约代码形如 rb2601 / IF2512 / SCZADD；取开头的字母部分作为品种。
-    match = re.match(r"[A-Za-z]+", symbol or "")
+    # 合约代码形如 rb2601 / IF2512 / SHFE.rb2601（tqsdk 全称）；去掉交易所前缀后取开头的字母部分作为品种。
+    bare = (symbol or "").split(".", 1)[-1]
+    match = re.match(r"[A-Za-z]+", bare)
     return match.group(0) if match else ""
 
 

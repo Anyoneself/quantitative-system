@@ -133,7 +133,12 @@ GET/POST /api/execution/strategies[/<id>[/status]]  策略登记（名称 / 负�
 GET/POST /api/execution/holidays  交易所节假日日历，调度器据此跳过
 GET /api/execution/events?format=csv  事件档案 CSV 导出
 POST /api/execution/cancel-all  人工撤销当前通道全部未完成委托（RISK-05：暂停新增、撤单、减仓/平仓分别操作；平仓走“目标为零”的调仓计划）
-GET /api/execution/quote?symbol=  行情：真实通道经 sidecar /quote 取最新价/买卖一/涨跌停并作为保证金参考价；模拟返回标记价
+GET /api/execution/quote?symbol=  行情：真实通道经 sidecar /quote 取最新价/买卖一/涨跌停/乘数并作为保证金参考价；模拟返回标记价
+GET/POST /api/execution/signals · POST /signals/plan · POST /signals/status
+                              统一策略输出（STR-03）：目标仓位 + 原因 + 数据时点 + 有效期，来源可为页面或外部研究进程；
+                              信号只能生成调仓计划再经风控逐笔提交，状态 待处理→已生成计划→已执行 / 已过期 / 已取消
+GET/POST /api/execution/contracts  合约规格目录（DATA-01）：内置乘数/保证金率 + 用户覆盖（按品种或合约）
+GET /api/execution/account-history · POST /api/execution/account-snapshot   账户日终记录（ACC-06），调度器收盘后自动记录
 GET/POST /api/execution/alerts 告警推送设置（webhook、最低等级）；GET /alerts/summary 未确认事件计数（导航角标）
 GET /api/ops/health           api/ops.py：数据库、执行层、CTP sidecar、对账核实、交易时段调度、告警推送、数据库备份、存储容量、
                               榜单调度、研究进程、后台观察、市场环境、只读桥
@@ -150,6 +155,10 @@ GET /api/ops/scheduler · POST /api/ops/scheduler/run   execution/scheduler.py�
 重启恢复（OPS-04）：模拟执行器首次使用时按档案重放成交重建持仓与实现盈亏、恢复未完成挂单（需重新设置标记价才撮合）；
 真实通道的状态以柜台为准，不从档案重建，只做对账。对账不自动抹平差异：外部委托只登记并告警，持仓差异只展示。
 
+操作令牌（SEC-01）：设置环境变量 `EXECUTION_OPERATOR_TOKEN` 后，下单、连接、暂停/恢复、限额、撤销全部、告警设置、合约覆盖、策略状态
+变更都要求请求头 `X-Operator-Token`，只读接口不受影响，令牌由页面存于 sessionStorage，不落库。单执行者（OPS-06）：Web 进程以
+`.execution.lock` 文件锁持有执行权，拿不到锁的第二个进程为只读备用实例，所有会产生委托或改变授权的操作返回 EXECUTOR_STANDBY。
+备份可配置 `QUANT_BACKUP_MIRROR_DIR` 异机镜像目录（挂载盘 / 同步目录），复制后校验哈希。
 连接 CTP 真实通道（SEC-04）要求 confirm=true 且风控限额已由用户保存（默认值不能上实盘），连接时写入发布记录
 （通道、限额版本、启用策略、理由）并产生严重事件。限额默认值只用于首次展示并在页面标明“未保存”，不代表适合用户；暂停新增只阻断开仓，平仓与撤单仍允许；
 事件确认只表示有人处理，不改变委托状态。`/api/execution/*` 与研究接口一样只接受同源本机访问。
@@ -228,7 +237,7 @@ quantitative-system/
 │   │   ├── __init__.py              # 执行层包标识
 │   │   ├── models.py                # 委托请求/委托/成交/持仓/账户数据模型，期货口径（LONG/SHORT、OPEN/CLOSE、手数）
 │   │   ├── gateway.py               # ExecutionGateway 抽象接口与 SimulationGateway 本地撮合（限价穿越、市价按标记价、T+0、保证金与实现盈亏、挂单重撮合、按档案重放恢复）
-│   │   ├── contracts.py             # 常见期货品种的合约乘数与近似保证金率，按品种前缀匹配，供模拟估算
+│   │   ├── contracts.py             # 常见期货品种的合约乘数与近似保证金率，按品种前缀匹配（兼容 tqsdk 交易所前缀），供模拟估算
 │   │   ├── ctp_gateway.py           # CtpGateway：经本机 HTTP 调用 tqsdk sidecar，映射委托状态/持仓/账户/成交；不可达时报错不回落
 │   │   ├── risk.py                  # 下单前风控：限额校验、暂停新增、保证金/持仓/频率/白名单/当日亏损逐项检查并返回可解释结果
 │   │   ├── scheduler.py             # 交易时段调度：盘前对账核实、收盘后日报归档、日终备份；到点幂等、失败重试、状态供健康面板

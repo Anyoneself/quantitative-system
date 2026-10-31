@@ -20,15 +20,24 @@ let futuresPollTimer = null;
 let futuresReport = null;
 let futuresPlan = null;
 let futuresStrategies = [];
+let futuresStaticsDirty = true;
+let futuresSignals = [];
+const OPERATOR_TOKEN_KEY = "quantlab.operatorToken";
+
+function operatorToken() {
+  try { return window.sessionStorage.getItem(OPERATOR_TOKEN_KEY) || ""; } catch (error) { return ""; }
+}
 
 function futuresVisible() {
   return currentPage === "trade" && typeof tradeView !== "undefined" && tradeView === "futures";
 }
 
 async function futuresRequest(path, body) {
+  const token = operatorToken();
   const options = body === undefined
     ? { cache: "no-store" }
-    : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+    : { method: "POST", headers: { "Content-Type": "application/json", ...(token ? { "X-Operator-Token": token } : {}) },
+        body: JSON.stringify(body) };
   return requestJson(`${FUTURES_API}${path}`, options);
 }
 
@@ -104,6 +113,7 @@ async function loadFuturesSnapshot() {
     if (version !== futuresRequestVersion) return;
     if (strategies) renderFuturesStrategies(strategies.strategies || [], strategies.summary);
     renderFuturesSnapshot(payload);
+    if (futuresStaticsDirty) loadFuturesStatics();
   } catch (error) {
     if (version !== futuresRequestVersion) return;
     const last = document.querySelector("#futures-snapshot-time").textContent.replace(/^读取于 /, "");
@@ -477,9 +487,207 @@ async function runFuturesAction(fn, failPrefix) {
     return false;
   } finally {
     setFuturesBusy(false);
+    futuresStaticsDirty = true;
     loadFuturesSnapshot();
   }
 }
+
+// ---------- 低频数据：状态/令牌、信号、账户日终记录、合约规格 ----------
+async function loadFuturesStatics() {
+  futuresStaticsDirty = false;
+  const [status, signals, history, contracts] = await Promise.allSettled([
+    futuresRequest("/status"), futuresRequest("/signals?limit=100"), futuresRequest("/account-history?limit=60"),
+    futuresRequest("/contracts"),
+  ]);
+  if (status.status === "fulfilled") {
+    document.querySelector("#futures-token-wrap").classList.toggle("hidden", !status.value.operator_token_required);
+    if (status.value.status?.executor === "standby") {
+      setFuturesMessage("本实例未持有执行锁（另一进程正在运行执行层），只能查看，不能下单或更改授权。", "error");
+    }
+  }
+  if (signals.status === "fulfilled") renderFuturesSignals(signals.value.signals || []);
+  else futuresEmptyRow(document.querySelector("#futures-signals"), 10, `读取信号失败：${signals.reason?.message || ""}`);
+  if (history.status === "fulfilled") renderFuturesAccountHistory(history.value.snapshots || []);
+  else futuresEmptyRow(document.querySelector("#futures-account-history"), 8, `读取失败：${history.reason?.message || ""}`);
+  if (contracts.status === "fulfilled") renderFuturesContracts(contracts.value.contracts || []);
+  else futuresEmptyRow(document.querySelector("#futures-contracts"), 5, `读取失败：${contracts.reason?.message || ""}`);
+}
+
+const FUTURES_SIGNAL_STATUS = { NEW: "待处理", PLANNED: "已生成计划", EXECUTED: "已执行", EXPIRED: "已过期", CANCELLED: "已取消" };
+
+function futuresSelectedSignalIds() {
+  return [...document.querySelectorAll("#futures-signals input[type=checkbox]:checked")].map((box) => box.value);
+}
+
+function updateFuturesSignalButtons() {
+  const selected = futuresSelectedSignalIds().length;
+  document.querySelector("#futures-signals-plan").disabled = selected === 0 || futuresBusy;
+  document.querySelector("#futures-signals-cancel").disabled = selected === 0 || futuresBusy;
+}
+
+function renderFuturesSignals(signals) {
+  futuresSignals = signals;
+  const body = document.querySelector("#futures-signals");
+  const select = document.querySelector("#signal-strategy");
+  const current = select.value;
+  const first = select.options[0];
+  select.replaceChildren(first);
+  futuresStrategies.filter((item) => item.status === "ACTIVE").forEach((item) => {
+    const option = document.createElement("option");
+    option.value = item.id;
+    option.textContent = `${item.name} v${item.version}`;
+    select.append(option);
+  });
+  if ([...select.options].some((option) => option.value === current)) select.value = current;
+  if (!signals.length) {
+    futuresEmptyRow(body, 10, "暂无信号");
+    updateFuturesSignalButtons();
+    return;
+  }
+  body.replaceChildren(...signals.map((signal) => {
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.value = signal.id;
+    box.disabled = signal.status !== "NEW";
+    box.setAttribute("aria-label", `选择信号 ${signal.symbol}`);
+    box.addEventListener("change", updateFuturesSignalButtons);
+    const status = document.createElement("span");
+    status.className = "futures-order-status";
+    status.dataset.status = signal.status === "NEW" ? "SUBMITTED" : signal.status === "EXECUTED" ? "FILLED" : "CANCELLED";
+    status.textContent = FUTURES_SIGNAL_STATUS[signal.status] || signal.status;
+    const strategy = futuresStrategies.find((item) => item.id === signal.strategy_id);
+    return futuresRow([
+      box, new Date(signal.created_at * 1000).toLocaleString("zh-CN"), strategy ? strategy.name : (signal.strategy_id ? `策略 ${signal.strategy_id}` : "手工"),
+      signal.symbol, `${signal.target_long} / ${signal.target_short}`,
+      signal.price === null || signal.price === undefined ? "--" : formatOptionalNumber(signal.price), signal.reason,
+      signal.data_as_of || "--", signal.valid_until ? new Date(signal.valid_until * 1000).toLocaleString("zh-CN") : "不限", status,
+    ]);
+  }));
+  updateFuturesSignalButtons();
+}
+
+function renderFuturesAccountHistory(snapshots) {
+  const body = document.querySelector("#futures-account-history");
+  if (!snapshots.length) {
+    futuresEmptyRow(body, 8, "尚无日终记录；收盘后调度器会自动记录，也可点“记录当前”");
+    return;
+  }
+  body.replaceChildren(...snapshots.map((item) => {
+    const change = document.createElement("span");
+    change.textContent = item.balance_change === null || item.balance_change === undefined ? "--" : formatOptionalNumber(item.balance_change);
+    if (typeof applyTone === "function" && item.balance_change !== null) applyTone(change, item.balance_change);
+    return futuresRow([
+      item.date, formatOptionalNumber(item.balance), change, formatOptionalNumber(item.available), formatOptionalNumber(item.margin),
+      formatOptionalNumber(item.realized_pnl), String((item.positions || []).length), item.source === "scheduled" ? "调度" : "手动",
+    ]);
+  }));
+}
+
+function renderFuturesContracts(contracts) {
+  const body = document.querySelector("#futures-contracts");
+  if (!contracts.length) {
+    futuresEmptyRow(body, 5, "暂无合约规格");
+    return;
+  }
+  body.replaceChildren(...contracts.map((item) => {
+    const action = document.createElement("button");
+    action.type = "button";
+    action.className = "text-button futures-detail-button";
+    action.textContent = item.source === "覆盖" ? "删除覆盖" : "覆盖";
+    action.addEventListener("click", async () => {
+      if (item.source === "覆盖") {
+        await runFuturesAction(async () => {
+          await futuresRequest("/contracts", { key: item.key, remove: true });
+          showToast(`已删除 ${item.key} 的覆盖`);
+        }, "删除覆盖失败");
+      } else {
+        document.querySelector("#contract-key").value = item.key;
+        document.querySelector("#contract-multiplier").value = item.multiplier;
+        document.querySelector("#contract-margin").value = item.margin_rate;
+        document.querySelector("#contract-key").focus();
+      }
+    });
+    const source = item.source === "覆盖" && item.default_multiplier !== null
+      ? `覆盖（内置 ${item.default_multiplier} / ${item.default_margin_rate}）` : item.source;
+    return futuresRow([item.key, String(item.multiplier), String(item.margin_rate), source, action]);
+  }));
+}
+
+document.querySelector("#futures-token").addEventListener("input", (event) => {
+  try { window.sessionStorage.setItem(OPERATOR_TOKEN_KEY, event.target.value.trim()); } catch (error) { /* 无存储权限时忽略 */ }
+});
+document.querySelector("#futures-token").value = operatorToken();
+
+document.querySelector("#futures-signal-new").addEventListener("click", () => {
+  document.querySelector("#futures-signal-form").classList.remove("hidden");
+  if (!document.querySelector("#signal-asof").value) {
+    document.querySelector("#signal-asof").value = new Date().toLocaleString("zh-CN", { hour12: false });
+  }
+  document.querySelector("#signal-symbol").focus();
+});
+document.querySelector("#futures-signal-cancel").addEventListener("click", () => {
+  document.querySelector("#futures-signal-form").classList.add("hidden");
+});
+document.querySelector("#futures-signal-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const strategyId = document.querySelector("#signal-strategy").value;
+  const priceRaw = document.querySelector("#signal-price").value;
+  const signal = {
+    symbol: document.querySelector("#signal-symbol").value.trim(),
+    target_long: Number(document.querySelector("#signal-long").value),
+    target_short: Number(document.querySelector("#signal-short").value),
+    reason: document.querySelector("#signal-reason").value.trim(),
+    data_as_of: document.querySelector("#signal-asof").value.trim(),
+    valid_seconds: Number(document.querySelector("#signal-valid").value || 240) * 60,
+    ...(priceRaw ? { price: Number(priceRaw) } : {}),
+    ...(strategyId ? { strategy_id: strategyId } : {}),
+  };
+  await runFuturesAction(async () => {
+    await futuresRequest("/signals", { signals: [signal], source: "manual" });
+    document.querySelector("#futures-signal-form").classList.add("hidden");
+    showToast("信号已登记");
+  }, "信号未登记");
+});
+document.querySelector("#futures-signals-plan").addEventListener("click", async () => {
+  const ids = futuresSelectedSignalIds();
+  if (!ids.length) return;
+  await runFuturesAction(async () => {
+    const payload = await futuresRequest("/signals/plan", { ids });
+    renderFuturesPlan(payload.plan);
+    const strategyId = payload.plan.steps[0]?.strategy_id || "";
+    const select = document.querySelector("#futures-plan-strategy");
+    if ([...select.options].some((option) => option.value === strategyId)) select.value = strategyId;
+    document.querySelector("#futures-plan-targets").value = payload.plan.steps.map((step) => `${step.symbol} ${step.target_long} ${step.target_short}${step.price ? ` ${step.price}` : ""}`).join("\n");
+    setFuturesMessage(`已按 ${ids.length} 条信号生成调仓计划 ${payload.plan.steps.length} 步，核对预检后点“提交通过的步骤”。`, "ok");
+    document.querySelector("#futures-plan-steps").scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }, "按信号生成计划失败");
+});
+document.querySelector("#futures-signals-cancel").addEventListener("click", async () => {
+  const ids = futuresSelectedSignalIds();
+  if (!ids.length) return;
+  await runFuturesAction(async () => {
+    await futuresRequest("/signals/status", { ids, status: "CANCELLED" });
+    showToast(`已取消 ${ids.length} 条信号`);
+  }, "取消信号失败");
+});
+document.querySelector("#futures-snapshot-now").addEventListener("click", async () => {
+  await runFuturesAction(async () => {
+    await futuresRequest("/account-snapshot", {});
+    showToast("已记录账户快照");
+  }, "记录失败");
+});
+document.querySelector("#futures-contract-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  await runFuturesAction(async () => {
+    await futuresRequest("/contracts", {
+      key: document.querySelector("#contract-key").value.trim(),
+      multiplier: Number(document.querySelector("#contract-multiplier").value),
+      margin_rate: Number(document.querySelector("#contract-margin").value),
+    });
+    document.querySelector("#futures-contract-form").reset();
+    showToast("合约规格覆盖已保存");
+  }, "覆盖未保存");
+});
 
 function selectFuturesDirection(direction) {
   futuresDirection = direction === "SHORT" ? "SHORT" : "LONG";
@@ -868,8 +1076,12 @@ document.querySelector("#futures-plan-submit").addEventListener("click", async (
         break;
       }
     }
+    const allOk = results.length === steps.length && results.every((item) => /全部成交|已报|部分成交/.test(item));
+    if (allOk && futuresPlan?.signal_ids?.length) {
+      await futuresRequest("/signals/status", { ids: futuresPlan.signal_ids, status: "EXECUTED" }).catch(() => null);
+    }
     setFuturesMessage(`调仓计划提交结果：${results.join("；")}${results.length < steps.length ? "；其余步骤已停止，请核对后重新生成计划" : ""}`,
-      results.every((item) => /全部成交|已报|部分成交/.test(item)) ? "ok" : "error");
+      allOk ? "ok" : "error");
     renderFuturesPlan(null);
     document.querySelector("#futures-plan-steps").replaceChildren();
     futuresEmptyRow(document.querySelector("#futures-plan-steps"), 8, "计划已提交，请重新生成以查看剩余差额");

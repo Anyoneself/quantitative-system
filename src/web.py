@@ -3,6 +3,8 @@ from __future__ import annotations
 import argparse
 import errno
 import json
+import os
+import secrets
 import sqlite3
 from dataclasses import asdict
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -45,6 +47,9 @@ from storage.migrations import initialize_database
 
 
 STATIC_DIR = Path(__file__).with_name("web_static")
+# 操作令牌（SEC-01）：设置 EXECUTION_OPERATOR_TOKEN 后，会产生委托或改变授权的执行接口需带 X-Operator-Token；只读接口不受影响。
+OPERATOR_TOKEN = os.getenv("EXECUTION_OPERATOR_TOKEN", "").strip()
+OPERATOR_PROTECTED = ("order", "connect", "halt", "risk", "cancel-all", "alerts", "contracts")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -59,7 +64,9 @@ def main(argv: list[str] | None = None) -> int:
     server.research_workbench.ensure_worker()
     MARKET_SCANNER.archive_enabled = True
     server.daily_scan_scheduler = start_daily_scan_scheduler(MARKET_SCANNER)
-    server.execution_service = ExecutionService(contract_spec=futures_contract_spec)
+    server.execution_service = ExecutionService(contract_spec=futures_contract_spec, exclusive=True)
+    if server.execution_service.executor_role != "primary":
+        print("执行层：另一进程持有执行锁，本实例为只读备用实例，不会发送委托。")
     server.execution_scheduler = start_execution_scheduler(server.execution_service)
     host, port = server.server_address
     print(f"Web 服务已启动：http://{host}:{port}")
@@ -72,6 +79,8 @@ def main(argv: list[str] | None = None) -> int:
             server.daily_scan_scheduler.stop()
         if getattr(server, "execution_scheduler", None):
             server.execution_scheduler.stop()
+        if getattr(server, "execution_service", None):
+            server.execution_service.release()
         server.research_workbench.close()
         server.server_close()
     return 0
@@ -486,12 +495,18 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
             self._send_json({"ok": False, "error": str(exc), "code": exc.code}, status=403)
             return
         parts = [part for part in path.split("/")[3:] if part]
+        if mutation and OPERATOR_TOKEN and _operator_protected(parts):
+            supplied = self.headers.get("X-Operator-Token", "")
+            if not secrets.compare_digest(supplied.encode(), OPERATOR_TOKEN.encode()):
+                self._send_json({"ok": False, "error": "该操作需要有效的操作令牌（X-Operator-Token）。", "code": "OPERATOR_TOKEN"},
+                                status=403)
+                return
         try:
             if mutation:
                 try:
                     payload = self._read_json()
                 except json.JSONDecodeError:
-                    if parts[:1] in (["connect"], ["disconnect"], ["reconcile"], ["cancel-all"]) or (len(parts) == 3 and parts[2] == "ack"):
+                    if parts[:1] in (["connect"], ["disconnect"], ["reconcile"], ["cancel-all"], ["account-snapshot"]) or (len(parts) == 3 and parts[2] == "ack"):
                         payload = {}
                     else:
                         raise
@@ -508,7 +523,8 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
             self._send_json({"ok": True, **result})
         except ExecutionError as exc:
             status = {"CONFIG_CONFLICT": 409, "STRATEGY_CONFLICT": 409, "ORDER_NOT_FOUND": 404, "EVENT_NOT_FOUND": 404,
-                      "STRATEGY_NOT_FOUND": 404, "STORAGE_UNAVAILABLE": 503}.get(exc.code, 422)
+                      "STRATEGY_NOT_FOUND": 404, "SIGNAL_NOT_FOUND": 404, "STORAGE_UNAVAILABLE": 503,
+                      "EXECUTOR_STANDBY": 409}.get(exc.code, 422)
             self._send_json({"ok": False, "error": str(exc), "code": exc.code}, status=status)
         except json.JSONDecodeError:
             self._send_json({"ok": False, "error": "请求不是有效 JSON。"}, status=400)
@@ -776,11 +792,25 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
             return
 
 
+def _operator_protected(parts: list[str]) -> bool:
+    if not parts:
+        return False
+    if parts[0] in OPERATOR_PROTECTED:
+        return True
+    return len(parts) == 3 and parts[0] == "strategies" and parts[2] == "status"
+
+
 def _execution_query(service, parts: list[str], query: dict):
     if parts == ["snapshot"]:
         return service.snapshot()
     if parts == ["status"]:
-        return {"status": service.status()}
+        return {"status": service.status(), "operator_token_required": bool(OPERATOR_TOKEN)}
+    if parts == ["signals"]:
+        return service.signals(query)
+    if parts == ["contracts"]:
+        return service.contracts()
+    if parts == ["account-history"]:
+        return service.account_history(query)
     if parts == ["orders"]:
         return service.orders(query)
     if len(parts) == 2 and parts[0] == "orders":
@@ -882,6 +912,16 @@ def _execution_mutation(service, parts: list[str], payload: dict):
         if payload:
             raise ExecutionError("BAD_REQUEST", "撤销全部挂单不接受参数。")
         return service.cancel_all()
+    if parts == ["signals"]:
+        return service.register_signals(payload)
+    if parts == ["signals", "plan"]:
+        return service.plan_from_signals(payload)
+    if parts == ["signals", "status"]:
+        return service.set_signal_status(payload)
+    if parts == ["contracts"]:
+        return service.save_contract_override(payload)
+    if parts == ["account-snapshot"]:
+        return service.record_account_snapshot(source="manual")
     if len(parts) == 3 and parts[0] == "events" and parts[2] == "ack":
         return service.acknowledge_event(parts[1])
     return None

@@ -59,7 +59,8 @@ class CtpGateway(ExecutionGateway):
         data = self._call("GET", f"/quote?symbol={urllib.parse.quote(symbol)}").get("quote") or {}
         return {"last_price": data.get("last_price"), "bid": data.get("bid"), "ask": data.get("ask"),
                 "upper_limit": data.get("upper_limit"), "lower_limit": data.get("lower_limit"),
-                "datetime": data.get("datetime"), "volume": data.get("volume")}
+                "datetime": data.get("datetime"), "volume": data.get("volume"),
+                "volume_multiple": data.get("volume_multiple"), "price_tick": data.get("price_tick")}
 
     def health(self) -> dict:
         """sidecar 的 /health 原样返回（ready / error / mode），供运行健康面板展示。"""

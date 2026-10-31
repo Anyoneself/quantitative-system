@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import fcntl
 import io
 import json
 import uuid
@@ -23,8 +24,9 @@ from zoneinfo import ZoneInfo
 from execution.gateway import ExecutionError, ExecutionGateway, SimulationGateway
 from execution.models import TERMINAL_STATUSES, Order, OrderRequest
 from execution.risk import DEFAULT_LIMITS, RiskCheck, _symbol_allowed, evaluate_order, validate_limits
+from execution.contracts import PRODUCT_SPECS, _product
 from storage import execution_repository as repo
-from storage.connection import connect_database
+from storage.connection import connect_database, resolve_database_path
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 LIMITS_KEY = "risk_limits"
@@ -32,6 +34,8 @@ HALT_KEY = "halt"
 ALERTS_KEY = "alerts"
 HOLIDAYS_KEY = "holidays"
 RELEASE_KEY = "live_release"
+CONTRACTS_KEY = "contract_overrides"
+SIGNAL_STATUS_LABELS = {"NEW": "待处理", "PLANNED": "已生成计划", "EXECUTED": "已执行", "EXPIRED": "已过期", "CANCELLED": "已取消"}
 STRATEGY_STATUS_LABELS = {"DRAFT": "草稿", "ACTIVE": "启用", "PAUSED": "暂停", "ARCHIVED": "归档"}
 SEVERITY_RANK = {"info": 0, "warning": 1, "critical": 2}
 DEFAULT_ALERTS = {"enabled": False, "webhook_url": "", "min_severity": "warning"}
@@ -42,15 +46,22 @@ STATUS_LABELS = {"PENDING": "待报", "SUBMITTED": "已报", "PARTIAL": "部分�
 
 class ExecutionService:
     def __init__(self, gateway: ExecutionGateway | None = None, *, initial_cash: float = 200000.0,
-                 contract_spec=None, db_path=None, clock=time.time):
+                 contract_spec=None, db_path=None, clock=time.time, exclusive: bool = False):
         self._lock = threading.RLock()
         self._marks: dict[str, float] = {}
-        self._contract_spec = contract_spec or (lambda symbol: {"multiplier": 1.0, "margin_rate": 0.10})
+        self._base_contract_spec = contract_spec or (lambda symbol: {"multiplier": 1.0, "margin_rate": 0.10})
+        self._overrides_cache: tuple[float, dict] | None = None
+        self._contract_spec = self._spec_with_overrides
+        self._db_path = db_path
+        self._clock = clock
         self._simulation = gateway if isinstance(gateway, SimulationGateway) else SimulationGateway(
             initial_cash=initial_cash, price_source=self._marks.get, contract_spec=self._contract_spec)
         self._gateway = gateway or self._simulation
-        self._db_path = db_path
-        self._clock = clock
+        # 单执行者（OPS-06）：Web 进程以 exclusive=True 持有文件锁；拿不到锁的实例只读，拒绝一切会产生委托或改变授权的操作。
+        self.executor_role = "primary"
+        self._lock_handle = None
+        if exclusive:
+            self._acquire_executor_lock()
         self._day_anchor: tuple[str, float] | None = None  # (上海日期, 当日起始实现盈亏)
         self.storage_error: str | None = None
         self._recovered = False
@@ -58,6 +69,87 @@ class ExecutionService:
         self.last_reconcile: dict | None = None
         self._alert_recent: dict[tuple[str, str], float] = {}
         self.alert_status: dict = {"delivered": 0, "failed": 0, "last_error": "", "last_delivered_at": None}
+
+    # ---------- 单执行者锁 ----------
+    def _acquire_executor_lock(self) -> None:
+        path = resolve_database_path(self._db_path).parent / ".execution.lock"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            handle = open(path, "a+")  # noqa: SIM115 - 需要长期持有
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self._lock_handle = handle
+            self.executor_role = "primary"
+        except OSError:
+            self.executor_role = "standby"
+
+    def _require_primary(self) -> None:
+        if self.executor_role != "primary":
+            raise ExecutionError("EXECUTOR_STANDBY", "本实例未持有执行锁（另一进程正在运行执行层），只读，不能下单、撤单或更改授权。")
+
+    def release(self) -> None:
+        if self._lock_handle is not None:
+            try:
+                fcntl.flock(self._lock_handle.fileno(), fcntl.LOCK_UN)
+                self._lock_handle.close()
+            except OSError:
+                pass
+            self._lock_handle = None
+
+    # ---------- 合约规格（DATA-01）：内置表 + 用户覆盖 ----------
+    def _spec_with_overrides(self, symbol: str) -> dict:
+        base = dict(self._base_contract_spec(symbol))
+        overrides = self._contract_overrides()
+        bare = symbol.split(".", 1)[-1]
+        product = _product(bare)
+        override = overrides.get(symbol) or overrides.get(bare) or overrides.get(product)
+        if override:
+            base.update({"multiplier": float(override["multiplier"]), "margin_rate": float(override["margin_rate"]),
+                         "override": True})
+        return base
+
+    def _contract_overrides(self) -> dict:
+        now = self._clock()
+        if self._overrides_cache and now - self._overrides_cache[0] < 5:
+            return self._overrides_cache[1]
+        record = self._with_db(lambda c: repo.get_setting(c, CONTRACTS_KEY), required=False)
+        overrides = dict(record["value"]) if record else {}
+        self._overrides_cache = (now, overrides)
+        return overrides
+
+    def contracts(self) -> dict:
+        overrides = self._contract_overrides()
+        products = []
+        for product, (multiplier, margin_rate) in sorted(PRODUCT_SPECS.items()):
+            override = overrides.get(product)
+            products.append({"key": product, "multiplier": float(override["multiplier"]) if override else multiplier,
+                             "margin_rate": float(override["margin_rate"]) if override else margin_rate,
+                             "default_multiplier": multiplier, "default_margin_rate": margin_rate,
+                             "source": "覆盖" if override else "内置"})
+        extra = [{"key": key, "multiplier": float(value["multiplier"]), "margin_rate": float(value["margin_rate"]),
+                  "default_multiplier": None, "default_margin_rate": None, "source": "覆盖"}
+                 for key, value in sorted(overrides.items()) if key not in PRODUCT_SPECS]
+        return {"contracts": products + extra, "overrides": overrides,
+                "note": "内置为常见近似值，真实通道以柜台参数为准；覆盖值用于模拟撮合与保证金估算。"}
+
+    def save_contract_override(self, payload: dict) -> dict:
+        if not isinstance(payload, dict) or not isinstance(payload.get("key"), str) or not 1 <= len(payload["key"].strip()) <= 32:
+            raise ExecutionError("BAD_REQUEST", "需要 1 到 32 字符的品种前缀或合约代码。")
+        key = payload["key"].strip()
+        overrides = dict(self._contract_overrides())
+        if payload.get("remove"):
+            overrides.pop(key, None)
+            message = f"已删除合约规格覆盖 {key}，恢复内置值"
+        else:
+            multiplier, margin_rate = payload.get("multiplier"), payload.get("margin_rate")
+            for name, value, low, high in (("multiplier", multiplier, 0.0001, 1e7), ("margin_rate", margin_rate, 0.0001, 1.0)):
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
+                    raise ExecutionError("BAD_REQUEST", f"{name} 必须在 {low} 到 {high} 之间。")
+            overrides[key] = {"multiplier": float(multiplier), "margin_rate": float(margin_rate)}
+            message = f"合约规格覆盖 {key}：乘数 {multiplier}，保证金率 {margin_rate}"
+        self._with_db(lambda c: repo.save_setting(c, CONTRACTS_KEY, overrides, expected_revision=None), required=True)
+        self._overrides_cache = None
+        self._with_db(lambda c: self._event(c, "CONTRACT_OVERRIDE", "info", message, detail=overrides.get(key)), required=False)
+        return self.contracts()
 
     # ---------- 存储 ----------
     @contextlib.contextmanager
@@ -187,6 +279,7 @@ class ExecutionService:
 
     def connect_live(self, payload: dict) -> dict:
         """显式切换到真实期货通道（CTP sidecar）。连接失败不切换、不回落到模拟；连接后立即对账核实。"""
+        self._require_primary()
         from execution.ctp_gateway import CtpGateway
         payload = payload or {}
         base_url = str(payload.get("base_url") or "http://127.0.0.1:8765")
@@ -236,7 +329,7 @@ class ExecutionService:
         halted = self.halt_state()
         return {"gateway": gateway.name, "connected": gateway.connected(), "live": gateway.name != "simulation",
                 "halted": bool(halted.get("halted")), "halt_reason": halted.get("reason", ""),
-                "storage_error": self.storage_error}
+                "storage_error": self.storage_error, "executor": self.executor_role}
 
     # ---------- 风控设置 / 暂停 ----------
     def limits(self) -> dict:
@@ -247,6 +340,7 @@ class ExecutionService:
                 "updated_at": record["updated_at"], "defaults": False}
 
     def save_limits(self, payload: dict) -> dict:
+        self._require_primary()
         if not isinstance(payload, dict):
             raise ExecutionError("BAD_REQUEST", "请求必须是对象。")
         limits = validate_limits(payload.get("limits") or {})
@@ -274,6 +368,7 @@ class ExecutionService:
                 "at": record["value"].get("at")}
 
     def set_halt(self, payload: dict) -> dict:
+        self._require_primary()
         if not isinstance(payload, dict) or not isinstance(payload.get("halted"), bool):
             raise ExecutionError("BAD_REQUEST", "halted 必须是布尔值。")
         reason = str(payload.get("reason", "")).strip()
@@ -311,6 +406,7 @@ class ExecutionService:
         return float(account.realized_pnl) - self._day_anchor[1]
 
     def place_order(self, payload: dict) -> dict:
+        self._require_primary()
         request = _parse_request(payload)
         with self._lock:
             self._ensure_recovered()
@@ -430,6 +526,7 @@ class ExecutionService:
             return {"order": placed.to_dict(), "risk": risk_dict, "status": status}
 
     def cancel_order(self, order_id: str) -> dict:
+        self._require_primary()
         if not isinstance(order_id, str) or not order_id:
             raise ExecutionError("BAD_ORDER_ID", "缺少委托编号。")
         with self._lock:
@@ -516,6 +613,7 @@ class ExecutionService:
         return {"strategy": self._with_db(save, required=True)}
 
     def set_strategy_status(self, strategy_id: str, payload: dict) -> dict:
+        self._require_primary()
         status = str((payload or {}).get("status", "")).upper()
         if status not in STRATEGY_STATUS_LABELS:
             raise ExecutionError("BAD_REQUEST", "状态只能是 DRAFT / ACTIVE / PAUSED / ARCHIVED。")
@@ -610,6 +708,155 @@ class ExecutionService:
                              event["gateway"], event.get("order_id") or "", event["message"],
                              datetime.fromtimestamp(event["acknowledged_at"], SHANGHAI).isoformat() if event.get("acknowledged_at") else ""])
         return buffer.getvalue()
+
+    # ---------- 信号（STR-03 / UI-03）：目标仓位 + 原因 + 数据时点 + 有效期，不直接触达通道 ----------
+    def signals(self, query: dict) -> dict:
+        limit = _query_int(query, "limit", 100, 1, 500)
+        status = _query_str(query, "status") or None
+        strategy_id = _query_str(query, "strategy_id") or None
+        now = self._clock()
+
+        def load(connection):
+            repo.expire_signals(connection, now)
+            return repo.list_signals(connection, limit=limit, status=status, strategy_id=strategy_id)
+
+        return {"signals": self._with_db(load, required=True)}
+
+    def register_signals(self, payload: dict) -> dict:
+        if not isinstance(payload, dict) or not isinstance(payload.get("signals"), list) or not 1 <= len(payload["signals"]) <= 100:
+            raise ExecutionError("BAD_REQUEST", "signals 必须是 1 到 100 项的列表。")
+        source = str(payload.get("source", "manual"))[:40] or "manual"
+        now = self._clock()
+        records = []
+        for raw in payload["signals"]:
+            if not isinstance(raw, dict) or not isinstance(raw.get("symbol"), str) or not raw["symbol"].strip():
+                raise ExecutionError("BAD_REQUEST", "每个信号需要 symbol。")
+            price = raw.get("price")
+            if price not in (None, ""):
+                try:
+                    price = float(price)
+                except (TypeError, ValueError) as exc:
+                    raise ExecutionError("BAD_REQUEST", "信号价格非法。") from exc
+                if price <= 0:
+                    raise ExecutionError("BAD_REQUEST", "信号价格必须大于 0。")
+            else:
+                price = None
+            valid_seconds = raw.get("valid_seconds")
+            if valid_seconds not in (None, ""):
+                if isinstance(valid_seconds, bool) or not isinstance(valid_seconds, (int, float)) or not 60 <= valid_seconds <= 7 * 86400:
+                    raise ExecutionError("BAD_REQUEST", "有效期需在 60 秒到 7 天之间。")
+            reason = str(raw.get("reason", "")).strip()
+            if not reason or len(reason) > 300:
+                raise ExecutionError("BAD_REQUEST", "每个信号需要 1 到 300 字的原因说明。")
+            records.append({
+                "id": uuid.uuid4().hex[:12], "strategy_id": str(raw.get("strategy_id") or "") or None,
+                "symbol": raw["symbol"].strip(), "target_long": _target_volume(raw.get("target_long", 0)),
+                "target_short": _target_volume(raw.get("target_short", 0)), "price": price, "reason": reason,
+                "data_as_of": str(raw.get("data_as_of", ""))[:40], "valid_until": now + float(valid_seconds) if valid_seconds else None,
+                "status": "NEW", "source": source, "plan": None, "created_at": now, "updated_at": now,
+            })
+
+        def save(connection):
+            saved = []
+            for record in records:
+                if record["strategy_id"]:
+                    strategy = repo.get_strategy(connection, record["strategy_id"])
+                    if strategy is None:
+                        raise ExecutionError("STRATEGY_NOT_FOUND", f"策略 {record['strategy_id']} 不存在。")
+                    if strategy["status"] != "ACTIVE":
+                        raise ExecutionError("BAD_REQUEST", f"策略「{strategy['name']}」未启用，不能登记信号。")
+                saved.append(repo.insert_signal(connection, record))
+            self._event(connection, "SIGNAL", "info", f"登记 {len(saved)} 条信号（来源 {source}）：" + "；".join(
+                f"{s['symbol']} 多 {s['target_long']} / 空 {s['target_short']}" for s in saved[:5]),
+                        detail={"ids": [s["id"] for s in saved]})
+            return saved
+
+        return {"signals": self._with_db(save, required=True)}
+
+    def plan_from_signals(self, payload: dict) -> dict:
+        ids = (payload or {}).get("ids")
+        if not isinstance(ids, list) or not 1 <= len(ids) <= 50 or not all(isinstance(i, str) for i in ids):
+            raise ExecutionError("BAD_REQUEST", "ids 必须是 1 到 50 个信号编号。")
+        now = self._clock()
+
+        def load(connection):
+            repo.expire_signals(connection, now)
+            items = []
+            for signal_id in ids:
+                record = repo.get_signal(connection, signal_id)
+                if record is None:
+                    raise ExecutionError("SIGNAL_NOT_FOUND", f"信号 {signal_id} 不存在。")
+                if record["status"] != "NEW":
+                    raise ExecutionError("BAD_REQUEST", f"信号 {signal_id} 状态为 {SIGNAL_STATUS_LABELS.get(record['status'], record['status'])}，不能生成计划。")
+                items.append(record)
+            return items
+
+        signals = self._with_db(load, required=True)
+        strategies = {s["strategy_id"] or "" for s in signals}
+        if len(strategies) > 1:
+            raise ExecutionError("BAD_REQUEST", "一次计划只能包含同一策略（或同为手工）的信号。")
+        symbols = [s["symbol"] for s in signals]
+        if len(set(symbols)) != len(symbols):
+            raise ExecutionError("BAD_REQUEST", "同一合约的多条信号请先取消旧的再生成计划。")
+        targets = [{"symbol": s["symbol"], "long": s["target_long"], "short": s["target_short"],
+                    **({"price": s["price"]} if s["price"] is not None else {})} for s in signals]
+        plan = self.plan_rebalance({"targets": targets, "strategy_id": next(iter(strategies))})["plan"]
+        plan["signal_ids"] = [s["id"] for s in signals]
+        for step in plan["steps"]:
+            step["signal_id"] = next((s["id"] for s in signals if s["symbol"] == step["symbol"]), None)
+
+        def mark(connection):
+            for signal in signals:
+                repo.update_signal(connection, signal["id"], status="PLANNED",
+                                   plan={"created_at": now, "steps": len([x for x in plan["steps"] if x["symbol"] == signal["symbol"]])}, now=now)
+
+        self._with_db(mark, required=False)
+        return {"plan": plan}
+
+    def set_signal_status(self, payload: dict) -> dict:
+        ids = (payload or {}).get("ids")
+        status = str((payload or {}).get("status", "")).upper()
+        if not isinstance(ids, list) or not ids or status not in ("EXECUTED", "CANCELLED"):
+            raise ExecutionError("BAD_REQUEST", "需要 ids 与状态（EXECUTED / CANCELLED）。")
+        now = self._clock()
+
+        def save(connection):
+            updated = []
+            for signal_id in ids:
+                record = repo.get_signal(connection, str(signal_id))
+                if record is None or record["status"] in ("EXECUTED", "CANCELLED"):
+                    continue
+                updated.append(repo.update_signal(connection, record["id"], status=status, now=now))
+            if updated:
+                self._event(connection, "SIGNAL_STATUS", "info",
+                            f"{len(updated)} 条信号标记为{SIGNAL_STATUS_LABELS[status]}", detail={"ids": [u["id"] for u in updated]})
+            return updated
+
+        return {"signals": self._with_db(save, required=True)}
+
+    # ---------- 账户日终记录（ACC-06） ----------
+    def record_account_snapshot(self, *, source: str = "manual") -> dict:
+        with self._lock:
+            self._ensure_recovered()
+            gateway = self._gateway
+            account = gateway.account()
+            positions = [item.to_dict() for item in gateway.positions()]
+            now = self._clock()
+            record = {"date": datetime.fromtimestamp(now, SHANGHAI).strftime("%Y-%m-%d"), "gateway": gateway.name,
+                      "balance": account.balance, "available": account.available, "margin": account.margin,
+                      "realized_pnl": self._daily_realized(account), "positions": positions, "source": source,
+                      "created_at": now}
+            self._with_db(lambda c: repo.upsert_account_snapshot(c, record), required=True)
+            return {"snapshot": record}
+
+    def account_history(self, query: dict) -> dict:
+        limit = _query_int(query, "limit", 90, 1, 365)
+        gateway = _query_str(query, "gateway") or self._gateway.name
+        items = self._with_db(lambda c: repo.list_account_snapshots(c, gateway=gateway, limit=limit), required=True)
+        for index, item in enumerate(items):
+            previous = items[index + 1] if index + 1 < len(items) else None
+            item["balance_change"] = (item["balance"] - previous["balance"]) if previous else None
+        return {"snapshots": items, "gateway": gateway}
 
     # ---------- 调仓计划（PORT-02 / UI-03） ----------
     def plan_rebalance(self, payload: dict) -> dict:
@@ -710,6 +957,7 @@ class ExecutionService:
 
     # ---------- 人工干预：撤销全部挂单（RISK-05） ----------
     def cancel_all(self) -> dict:
+        self._require_primary()
         with self._lock:
             self._ensure_recovered()
             gateway = self._gateway

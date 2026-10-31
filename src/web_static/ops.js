@@ -249,8 +249,9 @@ document.querySelector("#ops-alerts-form").addEventListener("input", () => { ops
 document.querySelector("#ops-alerts-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   try {
+    const token = (() => { try { return window.sessionStorage.getItem("quantlab.operatorToken") || ""; } catch (error) { return ""; } })();
     const payload = await requestJson("/api/execution/alerts", {
-      method: "POST", headers: { "Content-Type": "application/json" },
+      method: "POST", headers: { "Content-Type": "application/json", ...(token ? { "X-Operator-Token": token } : {}) },
       body: JSON.stringify({
         enabled: document.querySelector("#alerts-enabled").checked,
         webhook_url: document.querySelector("#alerts-url").value.trim(),
