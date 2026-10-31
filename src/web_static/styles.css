@@ -3231,3 +3231,37 @@ body.sidebar-collapsed .data-source-note { justify-content: center; padding: 10p
 .trade-fill-result { margin-top: 12px; padding: 12px 14px; border-radius: 10px; background: var(--surface); border: 1px solid var(--line); font-size: 12.5px; }
 .trade-fill-result ul { margin: 8px 0 0; padding-left: 18px; line-height: 1.7; }
 .trade-fill-result li[data-ok="false"] { color: var(--up); }
+
+/* ---------- 期货交易：买入卖出页内的独立子视图（2026-10-31） ---------- */
+#trade-page[data-trade-view="futures"] > :not(#futures-view) { display: none; }
+.futures-channel { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 16px; padding: 16px 0; border-top: 1px solid var(--line); }
+.futures-channel-state { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.futures-channel-state strong { display: block; font-size: 14px; }
+.futures-channel-state small { display: block; color: var(--text-soft); font-size: 12px; }
+.futures-channel-state .status-dot { background: var(--muted); box-shadow: 0 0 0 4px rgba(124, 135, 152, 0.12); }
+.futures-channel-state .status-dot[data-live="true"] { background: var(--up); box-shadow: 0 0 0 4px rgba(217, 58, 47, 0.12); }
+.futures-channel-actions { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin: 0; }
+.futures-channel-actions label { display: grid; gap: 6px; font-size: 12px; color: var(--text-soft); }
+.futures-channel-actions input { height: 40px; min-width: 240px; border: 1px solid var(--line); border-radius: 5px; background: #fff; color: var(--text); padding: 0 12px; }
+#futures-message[data-tone="error"] { color: var(--up); }
+#futures-message[data-tone="ok"] { color: var(--blue); }
+.futures-account-strip { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+#futures-form, #futures-form label, .futures-mark label { display: grid; gap: 10px; min-width: 0; }
+#futures-form { gap: 18px; }
+#futures-form label > span, .futures-mark label > span { font-size: 13px; color: var(--text-soft); }
+#futures-form input, #futures-form select, .futures-mark input { width: 100%; min-width: 0; height: 42px; border: 1px solid var(--line); border-radius: 5px; background: #fff; color: var(--text); padding: 0 12px; }
+#futures-short[aria-selected="true"] { color: #167267; background: #eaf7f2; }
+.futures-mark { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; align-items: end; gap: 12px; margin-top: 24px; padding-top: 20px; border-top: 1px dashed var(--line); }
+.futures-mark-title { grid-column: 1 / -1; margin: 0; font-size: 13px; color: var(--text-soft); }
+#futures-view .trade-holdings table { min-width: 640px; }
+.futures-order-status[data-status="FILLED"] { color: var(--blue); }
+.futures-order-status[data-status="REJECTED"], .futures-order-status[data-status="CANCELLED"] { color: var(--muted); }
+.futures-order-status[data-status="SUBMITTED"], .futures-order-status[data-status="PARTIAL"] { color: var(--amber); }
+.futures-cancel { min-height: 30px; padding: 0 12px; font-size: 12.5px; }
+.futures-empty { color: var(--muted); text-align: center; }
+.futures-order-id { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+@media (max-width: 900px) {
+  .futures-account-strip { grid-template-columns: 1fr 1fr; }
+  .futures-mark { grid-template-columns: 1fr; }
+  .futures-channel-actions input { min-width: 0; width: 100%; }
+}

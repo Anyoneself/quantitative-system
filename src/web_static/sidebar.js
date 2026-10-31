@@ -14,6 +14,7 @@ const sidebarGroupForPage = {
   settings: "settings",
 };
 let overviewView = "account";
+let tradeView = "stock";
 let sidebarRegime = null;
 
 setupSidebar();
@@ -28,6 +29,7 @@ function setupSidebar() {
         return;
       }
       if (view) setOverviewView(view);
+      if (node.dataset.tradeView) setTradeView(node.dataset.tradeView);
       navigateTo(target);
     });
   });
@@ -82,12 +84,14 @@ function syncSidebar(page, mode) {
     const { target, mode: itemMode, view } = node.dataset;
     let active = false;
     if (view) active = page === "overview" && view === overviewView;
+    else if (node.dataset.tradeView) active = page === "trade" && node.dataset.tradeView === tradeView;
     else if (itemMode) active = page === "market" && (mode || "scan") === itemMode;
     else active = target === page;
     node.classList.toggle("active", active);
     if (active) node.setAttribute("aria-current", "true");
     else node.removeAttribute("aria-current");
   });
+  if (page === "trade") applyTradeView(true);
 }
 
 function renderTopbarCrumb(page, mode) {
@@ -96,6 +100,7 @@ function renderTopbarCrumb(page, mode) {
   const subItem = [...document.querySelectorAll(".nav-sub-item")].find((node) => {
     const { target, mode: itemMode, view } = node.dataset;
     if (view) return page === "overview" && view === overviewView;
+    if (node.dataset.tradeView) return page === "trade" && node.dataset.tradeView === tradeView;
     if (itemMode) return page === "market" && (mode || "scan") === itemMode;
     return target === page && target !== "workbench" || target === page;
   });
@@ -126,6 +131,23 @@ function setOverviewView(view) {
   // 图表所在视图刚显示时画布尺寸才有效，借用 resize 流程重绘净值与雷达。
   window.dispatchEvent(new Event("resize"));
   window.scrollTo({ top: 0, behavior: "auto" });
+}
+
+// 买入卖出模块的两个独立视图：股票买卖（同花顺客户端）/ 期货交易（执行层），互不堆叠。
+function setTradeView(view) {
+  tradeView = view === "futures" ? "futures" : "stock";
+  applyTradeView(false);
+}
+
+function applyTradeView(load) {
+  const page = document.querySelector("#trade-page");
+  const futures = document.querySelector("#futures-view");
+  if (!page || !futures) return;
+  const showFutures = tradeView === "futures";
+  if (showFutures) page.dataset.tradeView = "futures";
+  else delete page.dataset.tradeView;
+  futures.classList.toggle("hidden", !showFutures);
+  if (load && showFutures && typeof loadFuturesSnapshot === "function") loadFuturesSnapshot();
 }
 
 function renderSidebarRegime(regime) {

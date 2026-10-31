@@ -2,7 +2,7 @@
 
 下列结构列出项目的源码、配置、脚本、测试及文档。运行时数据单独说明，不展开版本控制元数据、缓存和本地环境文件。
 
-当前网页开放总览、行情中心、研究工作台、买入卖出、自动化交易和系统设置。研究分区连接数据与版本、组合实验、单股验证、单股回测和前向模拟，加载 `experiments.js`、`paper.js` 与 `workbench.js`；手工账本页面仍不参与导航。买卖栏目核对草稿后可探测同花顺交易页控件并自动填入代码、限价、数量（默认不按买入/卖出，永远不按确认），最终确认仍在客户端由人完成；自动化栏目保存实盘规则草案并检查接入缺口，尚无执行器，后端始终阻断实盘启动。
+当前网页开放总览、行情中心、研究工作台、买入卖出、自动化交易和系统设置。研究分区连接数据与版本、组合实验、单股验证、单股回测和前向模拟，加载 `experiments.js`、`paper.js` 与 `workbench.js`；手工账本页面仍不参与导航。买卖栏目核对草稿后可探测同花顺交易页控件并自动填入代码、限价、数量（默认不按买入/卖出，永远不按确认），最终确认仍在客户端由人完成；自动化栏目保存实盘规则草案并检查接入缺口，尚无执行器，后端始终阻断实盘启动。买卖栏目另有「期货交易」子视图，接 `src/execution/` 执行层：默认本地模拟撮合，只有显式连接 CTP sidecar 后才发送真实期货委托，连接失败不回落。
 
 目标功能、研究与交易链路、优先级及阶段验收见 [成熟量化软件功能规划](quantitative-software-functions.md)。该规划不表示对应功能已经实现。
 
@@ -72,6 +72,33 @@ divergence.py                           |      仓位上限 100% / 70% / 50% / 3
 
 市场环境由 Web 层（单股分析、扫描启动）预先读取并缓存，`build_advice` 只读取缓存、不主动联网；缓存缺失时评分不含环境调整并在界面标明。所有洞察只用于解释和仓位控制，不产生订单，也不改变研究链路的实验与模拟。
 
+## 期货执行链路
+
+```text
+浏览器：买入卖出 › 期货交易（futures.js，买卖页内独立子视图）
+  |  /api/execution/order · cancel · mark · connect · disconnect · snapshot · status
+  v
+web.py ──> execution/service.py：ExecutionService（持有当前网关、标记价、显式切换）
+             |
+             +-- 默认 execution/gateway.py：SimulationGateway
+             |     本进程撮合：限价穿越成交 / 市价按标记价成交 / T+0 多空开平
+             |     保证金与实现盈亏按 execution/contracts.py 的乘数、保证金率估算
+             |     标记价更新后重撮合挂单；不发任何真实委托
+             |
+             +-- 显式 connect 后 execution/ctp_gateway.py：CtpGateway
+                   本机 HTTP（默认 127.0.0.1:8765）──> scripts/ctp_gateway.py（sidecar）
+                   sidecar 不可达 / 未就绪 → connect 抛错，服务层不切换、不回落模拟
+                                                   |
+                                                   v
+                                        .venv-ctp（Python 3.12）+ tqsdk
+                                        CTP_MODE=kq  天勤快期模拟（真实行情、服务器端撮合）
+                                        CTP_MODE=sim tqsdk 本地模拟
+                                        CTP_MODE=real 券商 CTP 账户
+                                        凭据只在 sidecar 进程环境变量中，主系统不保存
+```
+
+执行层数据模型（`execution/models.py`）统一为期货口径：方向 LONG/SHORT 指本笔委托的买卖方向，开平 OPEN/CLOSE，手数为正整数；平多用 SHORT、平空用 LONG。主环境是 Python 3.14，tqsdk 没有对应轮子，所以真实通道只能放在 3.12 sidecar；sidecar 把 tqsdk 的 ALIVE/FINISHED、volume_left、is_error 映射成本系统的委托状态，并在上期所/能源中心平仓时自动区分平今平昨。真实委托在前端每笔都要确认；股票侧的同花顺桥与期货执行层互不调用。
+
 ## 启动与组件关系
 
 ```text
@@ -121,6 +148,8 @@ quantitative-system/
 │   ├── check_startup.cjs            # 隔离验证配置复制、依赖安装、镜像回退、实例保护及启动失败，不操作真实容器
 │   ├── check_research_flow.py        # 临时数据库与本机 HTTP 验证研究闭环、损坏、失败、重启及观察控制，无测试类
 │   ├── check_workbench_ui.cjs        # 桌面/手机真实页面验证数据登记、参数版本、后台实验、比较及未保存输入
+│   ├── ctp_setup.sh                 # 建立期货 sidecar 的独立 Python 3.12 环境 .venv-ctp 并安装 tqsdk（先装二进制 numpy/pandas/scipy）
+│   ├── ctp_gateway.py               # 期货执行 sidecar：在 .venv-ctp 用 tqsdk 连快期模拟/本地模拟/真实 CTP，只监听 127.0.0.1 提供 /health /snapshot /order /cancel
 │   ├── quant                       # 优先使用项目虚拟环境，分派命令行与 Web 服务
 │   ├── quant.cmd                    # 同一入口的 Windows 批处理版本，供 PowerShell 与 cmd 使用
 │   ├── docker-entrypoint.sh         # 容器启动前初始化数据库，再启动 Web 服务
@@ -136,7 +165,14 @@ quantitative-system/
 ├── src/                             # 应用源码
 │   ├── __init__.py                  # 源码包标识
 │   ├── cli.py                      # 分析、扫描、回测、研究、数据体检和带预期版本的前向控制入口
-│   ├── web.py                      # HTTP 服务、接口路由、静态资源与扫描进度推送
+│   ├── web.py                      # HTTP 服务、接口路由、静态资源、扫描进度推送与期货执行接口（/api/execution/*）
+│   ├── execution/                  # 券商无关的期货执行层（模拟执行器 + CTP 适配器）
+│   │   ├── __init__.py              # 执行层包标识
+│   │   ├── models.py                # 委托请求/委托/成交/持仓/账户数据模型，期货口径（LONG/SHORT、OPEN/CLOSE、手数）
+│   │   ├── gateway.py               # ExecutionGateway 抽象接口与 SimulationGateway 本地撮合（限价穿越、市价按标记价、T+0、保证金与实现盈亏、挂单重撮合）
+│   │   ├── contracts.py             # 常见期货品种的合约乘数与近似保证金率，按品种前缀匹配，供模拟估算
+│   │   ├── ctp_gateway.py           # CtpGateway：经本机 HTTP 调用 tqsdk sidecar，映射委托状态/持仓/账户/成交；不可达时报错不回落
+│   │   └── service.py               # ExecutionService：持有当前网关、标记价、下单/撤单/快照、显式 connect_live / use_simulation
 │   ├── desktop/                    # 仅在本机开放的同花顺只读连接
 │   │   ├── __init__.py              # 本机连接包标识
 │   │   ├── macos.py                 # 固定客户端启动、版本和权限检查、隔离进程内的只读辅助功能采集；trade-form / fill-order 动作转交 trade_form.py
@@ -216,14 +252,15 @@ quantitative-system/
 │   │   ├── __init__.py              # 输出包标识
 │   │   └── formatter.py             # 买入观察和卖出风险结果的文本与 JSON 输出
 │   └── web_static/                 # 原生 Web 前端
-│       ├── index.html              # 六个主分区及五个研究子页；总览拆为账户与持仓 / 净值与风险 / 市场环境三个视图；侧栏分组带子项；手工账本隐藏且不可交互
+│       ├── index.html              # 六个主分区及五个研究子页；总览拆为账户与持仓 / 净值与风险 / 市场环境三个视图；买入卖出页内含期货交易子视图；侧栏分组带子项；手工账本隐藏且不可交互
 │       ├── styles.css              # 设计令牌（A 股红涨绿跌、墨蓝侧栏）、页面样式、布局与响应式适配，末尾为 2026-10 刷新层
 │       ├── app.js                  # 主导航与研究子页、单股验证回测、榜单详情、持仓建议及图表（K 线红涨绿跌）
 │       ├── insight.js              # 市场环境面板与迷你走势、榜单结论分布、评分归因条、置信度、交易计划与相对强弱渲染
-│       ├── sidebar.js              # 左侧导航：分组折叠、子项直达（研究子页 / 榜单与个股 / 总览三个独立视图）、顶栏面包屑、收窄模式、市场脉搏迷你走势与扫描进度；页内不再有搜索框与切换标签
+│       ├── sidebar.js              # 左侧导航：分组折叠、子项直达（研究子页 / 榜单与个股 / 总览三个独立视图 / 买卖页的股票买卖与期货交易两个子视图）、顶栏面包屑、收窄模式、市场脉搏迷你走势与扫描进度；页内不再有搜索框与切换标签
 │       ├── experiments.js          # 独立组合实验、报告与共享图表、来源版本及前向入口
 │       ├── client.js               # 设置页连接与权限、可见页自动同步、风险/建议轮询及过期阻断
 │       ├── trade.js                # 买卖表单、草稿核对与失效、逐字段复制、交易页探测与“填入同花顺、人工确认”，不提交交易
+│       ├── futures.js              # 期货交易子视图：通道状态与显式切换（本地模拟 / CTP 网关）、下单撤单、模拟标记价、账户/持仓/委托/成交快照与轮询，真实委托逐笔确认
 │       ├── automation.js           # 实盘配置表单、接入检查与未保存输入保护，启动按钮不可用
 │       ├── paper.js                # 前向模拟创建、推进、暂停恢复、证据报告及来源实验
 │       └── workbench.js            # 数据导入采集、数字参数配置、版本保存、异步任务、实验比较及后台观察控制
@@ -292,3 +329,5 @@ data/
         ├── report.md               # 便于阅读的实验摘要与限制说明
         └── manifest.json           # 归档文件的内容哈希清单
 ```
+
+`.venv-ctp/` 是期货 sidecar 的独立 Python 3.12 环境，由 `scripts/ctp_setup.sh` 创建并被 `.gitignore` 忽略；主服务进程不加载它。真实通道的凭据（天勤账户、券商 CTP 账户）只以环境变量传给 sidecar 进程，不写入仓库或 `data/`。

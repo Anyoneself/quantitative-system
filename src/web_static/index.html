@@ -8,7 +8,7 @@
       content="QuantLab 提供账户总览、股票买入候选和持仓卖出建议。"
     />
     <title>QuantLab · 量化投资工作台</title>
-    <link rel="stylesheet" href="/styles.css?v=20261030-fill" />
+    <link rel="stylesheet" href="/styles.css?v=20261031-futures" />
   </head>
   <body>
     <div class="app-shell">
@@ -92,7 +92,12 @@
             <button class="nav-item" type="button" data-page="trade" title="买入卖出">
               <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h13l-3-3"/><path d="M20 16H7l3 3"/></svg></span>
               <span class="nav-label">买入卖出</span>
+              <span class="nav-caret" aria-hidden="true"></span>
             </button>
+            <div class="nav-sub">
+              <button class="nav-sub-item" type="button" data-target="trade" data-trade-view="stock">股票买卖</button>
+              <button class="nav-sub-item" type="button" data-target="trade" data-trade-view="futures">期货交易</button>
+            </div>
           </div>
           <div class="nav-group" data-group="automation">
             <button class="nav-item" type="button" data-page="automation" title="自动化交易">
@@ -791,6 +796,78 @@
                 <tbody id="trade-positions"></tbody>
               </table></div>
             </section>
+            <section id="futures-view" class="futures-view hidden" aria-label="期货交易">
+              <header class="page-heading">
+                <div><p class="eyebrow">FUTURES EXECUTION</p><h1>期货交易</h1><p class="page-subtitle">本地模拟执行器 · CTP 通道需显式连接</p></div>
+                <div class="trade-header-actions">
+                  <button id="futures-refresh" class="icon-button" type="button" title="刷新账户、持仓与委托" aria-label="刷新账户、持仓与委托">↻</button>
+                </div>
+              </header>
+              <div class="futures-channel">
+                <div class="futures-channel-state"><span class="status-dot" id="futures-channel-dot" data-live="false"></span><div><strong id="futures-channel-name">本地模拟执行器</strong><small id="futures-channel-detail">不发送真实委托</small></div></div>
+                <form id="futures-connect-form" class="futures-channel-actions">
+                  <label><span>CTP 网关地址（sidecar）</span><input id="futures-gateway-url" type="url" value="http://127.0.0.1:8765" /></label>
+                  <button id="futures-connect" class="secondary-button" type="submit">连接 CTP 网关</button>
+                  <button id="futures-disconnect" class="secondary-button" type="button" disabled>回到本地模拟</button>
+                </form>
+              </div>
+              <p id="futures-message" class="client-boundary" role="status">期货委托默认走本地模拟撮合。切换到 CTP 网关需先启动 sidecar（scripts/ctp_gateway.py）；连接失败不会自动回落，真实委托每笔都需确认。</p>
+              <div class="trade-account-strip futures-account-strip">
+                <div><span>账户权益</span><strong id="futures-balance">--</strong></div>
+                <div><span>可用资金</span><strong id="futures-available">--</strong></div>
+                <div><span>占用保证金</span><strong id="futures-margin">--</strong></div>
+                <div><span>实现盈亏</span><strong id="futures-realized">--</strong><small id="futures-snapshot-time">尚未读取</small></div>
+              </div>
+              <div class="trade-workspace">
+                <section class="trade-entry" aria-label="期货委托">
+                  <div class="trade-side-tabs" role="tablist" aria-label="委托方向">
+                    <button id="futures-long" type="button" role="tab" aria-selected="true" aria-controls="futures-form" data-futures-direction="LONG">买入（做多 / 平空）</button>
+                    <button id="futures-short" type="button" role="tab" aria-selected="false" aria-controls="futures-form" tabindex="-1" data-futures-direction="SHORT">卖出（做空 / 平多）</button>
+                  </div>
+                  <form id="futures-form" role="tabpanel" aria-labelledby="futures-long">
+                    <label><span>合约代码</span><input id="futures-symbol" maxlength="32" placeholder="模拟：rb2601；CTP：SHFE.rb2601" required /></label>
+                    <div class="trade-numbers">
+                      <label><span>开平</span><select id="futures-offset"><option value="OPEN">开仓</option><option value="CLOSE">平仓</option></select></label>
+                      <label><span>手数</span><input id="futures-volume" type="number" min="1" max="10000" step="1" inputmode="numeric" required /></label>
+                    </div>
+                    <div class="trade-numbers">
+                      <label><span>限价（留空为市价）</span><input id="futures-price" type="number" min="0.01" max="1000000" step="0.01" inputmode="decimal" /></label>
+                      <label><span>备注</span><input id="futures-note" maxlength="64" /></label>
+                    </div>
+                    <p id="futures-order-hint" class="client-boundary">--</p>
+                    <button id="futures-submit" class="primary-button" type="submit">提交模拟委托</button>
+                  </form>
+                  <p id="futures-error" class="error-state hidden" role="alert"></p>
+                  <form id="futures-mark-form" class="futures-mark" aria-label="模拟标记价">
+                    <p class="futures-mark-title">模拟标记价：模拟执行器按此价撮合市价单与挂单（真实通道不需要）</p>
+                    <label><span>合约（留空用上方合约）</span><input id="futures-mark-symbol" maxlength="32" placeholder="rb2601" /></label>
+                    <label><span>标记价</span><input id="futures-mark-price" type="number" min="0.01" max="1000000" step="0.01" inputmode="decimal" /></label>
+                    <button id="futures-mark-submit" class="secondary-button" type="submit">更新标记价</button>
+                  </form>
+                </section>
+                <section class="trade-review-panel" aria-label="期货持仓">
+                  <h2>持仓</h2>
+                  <div class="table-scroll"><table class="data-table">
+                    <thead><tr><th>合约</th><th>多头手数</th><th>多头均价</th><th>空头手数</th><th>空头均价</th></tr></thead>
+                    <tbody id="futures-positions"></tbody>
+                  </table></div>
+                </section>
+              </div>
+              <section class="trade-holdings" aria-label="期货委托">
+                <h2>委托</h2>
+                <div class="table-scroll"><table class="data-table">
+                  <thead><tr><th>编号</th><th>合约</th><th>方向</th><th>开平</th><th>手数</th><th>价格</th><th>状态</th><th>已成交</th><th>操作</th></tr></thead>
+                  <tbody id="futures-orders"></tbody>
+                </table></div>
+              </section>
+              <section class="trade-holdings" aria-label="期货成交">
+                <h2>成交</h2>
+                <div class="table-scroll"><table class="data-table">
+                  <thead><tr><th>时间</th><th>合约</th><th>方向</th><th>开平</th><th>手数</th><th>价格</th></tr></thead>
+                  <tbody id="futures-fills"></tbody>
+                </table></div>
+              </section>
+            </section>
           </section>
 
           <section class="page" id="automation-page" data-page-panel="automation">
@@ -1468,9 +1545,10 @@
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
     <script src="/app.js?v=20261030-fill"></script>
     <script src="/insight.js?v=20261030-insight"></script>
-    <script src="/sidebar.js?v=20261030-fill"></script>
+    <script src="/sidebar.js?v=20261031-futures"></script>
     <script src="/client.js"></script>
     <script src="/trade.js"></script>
+    <script src="/futures.js"></script>
     <script src="/automation.js"></script>
     <script src="/experiments.js"></script>
     <script src="/paper.js"></script>

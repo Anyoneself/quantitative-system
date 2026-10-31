@@ -28,6 +28,9 @@ from analysis.ml_model import ALGORITHMS
 from analysis.market_scanner import MARKET_SCANNER
 from analysis.market_scanner import refresh_market_regime_async
 from analysis.scan_archive import start_daily_scan_scheduler
+from execution.service import ExecutionService
+from execution.gateway import ExecutionError
+from execution.contracts import contract_spec as futures_contract_spec
 from data.industry import INDUSTRIES
 from analysis.scanner import parse_symbols, scan_top_stocks
 from analysis.regime import load_market_regime, regime_payload
@@ -54,6 +57,7 @@ def main(argv: list[str] | None = None) -> int:
     server.research_workbench.ensure_worker()
     MARKET_SCANNER.archive_enabled = True
     server.daily_scan_scheduler = start_daily_scan_scheduler(MARKET_SCANNER)
+    server.execution_service = ExecutionService(contract_spec=futures_contract_spec)
     host, port = server.server_address
     print(f"Web 服务已启动：http://{host}:{port}")
     try:
@@ -79,6 +83,7 @@ def _create_server(host: str, port: int) -> ThreadingHTTPServer:
             server.desktop_bridge = TonghuashunBridge(automation_path=Path("data/app/live_automation.json"))
             server.research_workbench = None
             server.research_lock = Lock()
+            server.execution_service = ExecutionService(contract_spec=futures_contract_spec)
             return server
         except OSError as exc:
             if exc.errno != errno.EADDRINUSE:
@@ -153,6 +158,10 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
         if path == "/api/portfolios":
             self._handle_create_portfolio()
             return
+        if path in ("/api/execution/order", "/api/execution/cancel", "/api/execution/mark",
+                    "/api/execution/connect", "/api/execution/disconnect"):
+            self._handle_execution(path.rsplit("/", 1)[1])
+            return
         portfolio_route = _portfolio_route(path)
         if portfolio_route and portfolio_route[1] == "transactions":
             self._handle_record_transaction(portfolio_route[0])
@@ -176,6 +185,12 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
             return
         if path == "/api/health":
             self._handle_health()
+            return
+        if path == "/api/execution/snapshot":
+            self._handle_execution("snapshot")
+            return
+        if path == "/api/execution/status":
+            self._handle_execution("status")
             return
         if path == "/api/market-regime":
             force = parse_qs(parsed.query).get("refresh", ["0"])[0] == "1"
@@ -451,6 +466,42 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
             self._send_json({"ok": False, "error": "请求不是有效 JSON。"}, status=400)
         except ValueError as exc:
             self._send_json({"ok": False, "error": str(exc)}, status=400)
+
+    def _handle_execution(self, action: str) -> None:
+        service = getattr(self.server, "execution_service", None)
+        if service is None:
+            self._send_json({"ok": False, "error": "执行服务未初始化。"}, status=503)
+            return
+        try:
+            if action == "snapshot":
+                self._send_json({"ok": True, **service.snapshot()})
+                return
+            if action == "status":
+                self._send_json({"ok": True, "status": service.status()})
+                return
+            try:
+                payload = self._read_json()
+            except json.JSONDecodeError:
+                if action in ("connect", "disconnect"):
+                    payload = {}
+                else:
+                    raise
+            if action == "order":
+                self._send_json({"ok": True, **service.place_order(payload)})
+            elif action == "cancel":
+                self._send_json({"ok": True, **service.cancel_order(payload.get("order_id"))})
+            elif action == "mark":
+                self._send_json({"ok": True, **service.set_mark(payload.get("symbol"), payload.get("price"))})
+            elif action == "connect":
+                self._send_json({"ok": True, **service.connect_live(payload)})
+            elif action == "disconnect":
+                self._send_json({"ok": True, **service.use_simulation()})
+            else:
+                self._send_json({"ok": False, "error": "未知的执行操作。"}, status=404)
+        except ExecutionError as exc:
+            self._send_json({"ok": False, "error": str(exc), "code": exc.code}, status=422)
+        except json.JSONDecodeError:
+            self._send_json({"ok": False, "error": "请求不是有效 JSON。"}, status=400)
 
     def _handle_health(self) -> None:
         try:
