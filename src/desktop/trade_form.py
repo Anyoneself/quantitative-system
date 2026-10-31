@@ -24,6 +24,11 @@ FIELD_PATTERNS = {
     "quantity": re.compile(r"买入量|卖出量|委托量|股数|数量"),
 }
 SIDE_TITLES = {"BUY": re.compile(r"^\s*买\s*入\s*$"), "SELL": re.compile(r"^\s*卖\s*出\s*$")}
+# 同花顺 Mac 版交易页：提交按钮为“确定买入 / 确定卖出”，纯“买入 / 卖出”是方向页签。
+SUBMIT_TITLES = {"BUY": re.compile(r"^\s*(确定|确认)?\s*买\s*入\s*(下单)?\s*$"),
+                 "SELL": re.compile(r"^\s*(确定|确认)?\s*卖\s*出\s*(下单)?\s*$")}
+LABEL_TEXTS = {"symbol": {"代码", "证券代码", "股票代码"}, "price": {"价格", "委托价", "买入价", "卖出价", "限价"},
+               "quantity": {"数量", "委托量", "买入量", "卖出量", "股数"}}
 CONFIRM_TITLE = re.compile(r"确认|确定|提交|下单")
 CONTROL_ROLES = {"AXTextField", "AXSecureTextField", "AXButton", "AXRadioButton", "AXCheckBox",
                  "AXPopUpButton", "AXStaticText", "AXTabGroup", "AXComboBox"}
@@ -43,7 +48,25 @@ class AccessibilityWriter(AccessibilityReader):
         self.ax.AXUIElementPerformAction.argtypes = [ct.c_void_p, ct.c_void_p]
         self.ax.AXUIElementCopyActionNames.restype = ct.c_int
         self.ax.AXUIElementCopyActionNames.argtypes = [ct.c_void_p, ct.POINTER(ct.c_void_p)]
+        self.ax.AXValueGetValue.restype = ct.c_bool
+        self.ax.AXValueGetValue.argtypes = [ct.c_void_p, ct.c_int, ct.c_void_p]
         self.retained: list[int] = []
+
+    def frame(self, element):
+        """返回 (x, y, w, h)，读取失败返回 None。"""
+        values = []
+        for name, kind in (("AXPosition", 1), ("AXSize", 2)):
+            value = self.attribute(element, name)
+            if not value:
+                return None
+            try:
+                pair = (ct.c_double * 2)()
+                if not self.ax.AXValueGetValue(value, kind, pair):
+                    return None
+                values.extend([float(pair[0]), float(pair[1])])
+            finally:
+                self.cf.CFRelease(value)
+        return tuple(values)
 
     # ---------- 基础读写 ----------
     def _key(self, name: str):
@@ -93,7 +116,10 @@ class AccessibilityWriter(AccessibilityReader):
             self.cf.CFRelease(value)
 
     def press(self, element) -> bool:
-        key = self._key("AXPress")
+        return self.perform(element, "AXPress")
+
+    def perform(self, element, action: str) -> bool:
+        key = self._key(action)
         try:
             return self.ax.AXUIElementPerformAction(element, key) == 0
         finally:
@@ -166,7 +192,7 @@ class AccessibilityWriter(AccessibilityReader):
                   "title": self.text(element, "AXTitle"), "description": self.text(element, "AXDescription"),
                   "placeholder": self.text(element, "AXPlaceholderValue"),
                   "enabled": self.boolean(element, "AXEnabled"), "text": "", "settable": False, "actions": [],
-                  "nearby_label": last_label or ""}
+                  "nearby_label": last_label or "", "frame": self.frame(element)}
         if role != "AXSecureTextField":
             record["text"] = (self.text(element, "AXValue") or "")[:64]
         if role in {"AXTextField", "AXComboBox"}:
@@ -184,26 +210,70 @@ def _label_of(control: dict) -> str:
                                   control.get("description"), control.get("nearby_label")]))
 
 
-def classify(controls: list[dict]) -> dict:
-    fields = {"symbol": [], "price": [], "quantity": []}
-    submit = {"BUY": [], "SELL": []}
-    side_tabs = {"BUY": [], "SELL": []}
-    confirm_buttons = []
+def _normalize(text: str) -> str:
+    return re.sub(r"[\s:：*＊]", "", text or "")
+
+
+def _align_fields(controls: list[dict]) -> dict:
+    """按屏幕坐标把“代码/价格/数量”标签与同一行、位于其右侧的可写输入框配对。"""
+    labels = {key: [] for key in LABEL_TEXTS}
     for control in controls:
+        if control["role"] == "AXStaticText" and control.get("frame"):
+            text = _normalize(control["text"] or control["title"])
+            for key, names in LABEL_TEXTS.items():
+                if text in names:
+                    labels[key].append(control)
+    inputs = [item for item in controls if item["role"] in {"AXTextField", "AXComboBox"}
+              and item["settable"] and item["enabled"] is not False and item.get("frame") and not item["placeholder"]]
+    result = {key: [] for key in LABEL_TEXTS}
+    for key, items in labels.items():
+        for label in items:
+            lx, ly, lw, lh = label["frame"]
+            best, best_gap = None, None
+            for field in inputs:
+                fx, fy, fw, fh = field["frame"]
+                if fx + fw <= lx:
+                    continue  # 输入框必须在标签右侧
+                gap = abs((fy + fh / 2) - (ly + lh / 2))
+                if gap <= max(fh, lh) and (best_gap is None or gap < best_gap or (gap == best_gap and fx < best["frame"][0])):
+                    best, best_gap = field, gap
+            if best is not None and best not in result[key]:
+                result[key].append(best)
+    return result
+
+
+def classify(controls: list[dict]) -> dict:
+    fields = _align_fields(controls)
+    for control in controls:  # 坐标对齐失败时退回到标题/占位/邻近标签关键词
         if control["role"] in {"AXTextField", "AXComboBox"} and control["enabled"] is not False:
             label = _label_of(control)
             for key, pattern in FIELD_PATTERNS.items():
-                if pattern.search(label):
+                if not fields[key] and pattern.search(label):
                     fields[key].append(control)
                     break
-        if control["role"] in {"AXButton", "AXRadioButton"}:
-            title = control["title"] or control["text"] or control["description"]
-            for side, pattern in SIDE_TITLES.items():
-                if pattern.match(title or ""):
-                    (submit if control["role"] == "AXButton" else side_tabs)[side].append(control)
-            if control["in_sheet"] or control["window_subrole"] == "AXDialog":
-                if CONFIRM_TITLE.search(title or ""):
-                    confirm_buttons.append(control)
+    submit = {"BUY": [], "SELL": []}
+    plain = {"BUY": [], "SELL": []}
+    side_tabs = {"BUY": [], "SELL": []}
+    confirm_buttons = []
+    for control in controls:
+        if control["role"] not in {"AXButton", "AXRadioButton"}:
+            continue
+        title = control["title"] or control["text"] or control["description"] or ""
+        in_dialog = control["in_sheet"] or control["window_subrole"] == "AXDialog"
+        if in_dialog:
+            if CONFIRM_TITLE.search(title):
+                confirm_buttons.append(control)
+            continue
+        for side in ("BUY", "SELL"):
+            if SIDE_TITLES[side].match(title):
+                (plain if control["role"] == "AXButton" else side_tabs)[side].append(control)
+            elif SUBMIT_TITLES[side].match(title):
+                submit[side].append(control)
+    for side in ("BUY", "SELL"):
+        if submit["BUY"] or submit["SELL"]:
+            side_tabs[side].extend(plain[side])  # 存在“确定买入/卖出”时，纯“买入/卖出”是方向页签
+        else:
+            submit[side].extend(plain[side])
     return {"fields": fields, "submit": submit, "side_tabs": side_tabs, "confirm_buttons": confirm_buttons}
 
 
@@ -259,9 +329,9 @@ def fill_order(pid: int, ticket: dict) -> dict:
         if not summary["ready"]:
             return {"error": "TRADE_FORM_UNRECOGNIZED", "probe": summary}
         steps = []
-        # 方向页签：仅当唯一且未选中时按一次，然后重新采集控件。
+        # 方向页签：当前页没有本方向的提交按钮而有本方向页签时，按一次页签后重新采集控件。
         tabs = mapping["side_tabs"][side]
-        if len(tabs) == 1 and tabs[0].get("selected") is False and "AXPress" in tabs[0]["actions"]:
+        if not mapping["submit"][side] and len(tabs) == 1 and "AXPress" in tabs[0]["actions"]:
             writer.press(tabs[0]["_ref"])
             steps.append({"step": "select_side", "ok": True})
             time.sleep(0.4)
@@ -272,13 +342,17 @@ def fill_order(pid: int, ticket: dict) -> dict:
             summary = summarize(controls, mapping)
             if not summary["ready"]:
                 return {"error": "TRADE_FORM_UNRECOGNIZED", "probe": summary, "steps": steps}
+        if not mapping["submit"][side]:
+            return {"error": "TRADE_SIDE_MISMATCH", "probe": summary, "steps": steps}
         filled = {}
         for key in ("symbol", "price", "quantity"):
             field = mapping["fields"][key][0]
             if not field["settable"]:
                 return {"error": "TRADE_FIELD_NOT_WRITABLE", "field": key, "probe": summary, "steps": steps}
             ok = writer.set_text(field["_ref"], values[key])
-            time.sleep(0.5 if key == "symbol" else 0.2)
+            if ok and "AXConfirm" in field["actions"]:
+                writer.perform(field["_ref"], "AXConfirm")  # 相当于回车，让客户端按代码联动行情
+            time.sleep(0.8 if key == "symbol" else 0.3)
             readback = (writer.text(field["_ref"], "AXValue") or "").strip()
             filled[key] = {"written": ok, "readback": readback}
             steps.append({"step": f"fill_{key}", "ok": ok and _same(readback, values[key], key)})
