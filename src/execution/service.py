@@ -1,27 +1,78 @@
-"""执行服务：持有当前激活的执行网关，对上层（API/CLI）提供统一入口。
+"""执行服务：持有当前激活的执行网关，对上层（API/CLI）提供统一入口，并负责交易闭环的
+持久化（订单档案、成交、事件）、下单前风控、暂停新增、日报与追溯。
 
-默认使用本地模拟执行器，参考价接公开行情（期货合约用现有行情源时可注入）。
-真实期货通道（CTP / tqsdk）在 execution.ctp_gateway 实现，仅在显式配置且 sidecar 可达时启用；
-任何时候实盘下单都必须由用户显式选择通道并确认，本服务不自动切换到真实通道。
+默认使用本地模拟执行器；真实期货通道（CTP / tqsdk）只在用户显式 connect_live 且 sidecar 可达时启用，
+连接失败不切换、不回落。所有委托在发送前先落库为意图（ORD-03），风控结果随委托一起留档（RISK-06）；
+执行档案不可写时拒绝发送新委托，而不是发出无记录的委托。
 """
 from __future__ import annotations
 
+import contextlib
+import sqlite3
 import threading
+import time
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from execution.gateway import ExecutionError, ExecutionGateway, SimulationGateway
-from execution.models import OrderRequest
+from execution.models import TERMINAL_STATUSES, Order, OrderRequest
+from execution.risk import DEFAULT_LIMITS, evaluate_order, validate_limits
+from storage import execution_repository as repo
+from storage.connection import connect_database
+
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+LIMITS_KEY = "risk_limits"
+HALT_KEY = "halt"
+OPEN_STATUSES = ("PENDING", "SUBMITTED", "PARTIAL")
+STATUS_LABELS = {"PENDING": "待报", "SUBMITTED": "已报", "PARTIAL": "部分成交", "FILLED": "全部成交",
+                 "CANCELLED": "已撤单", "REJECTED": "已拒绝", "UNKNOWN": "结果未知"}
 
 
 class ExecutionService:
     def __init__(self, gateway: ExecutionGateway | None = None, *, initial_cash: float = 200000.0,
-                 contract_spec=None):
+                 contract_spec=None, db_path=None, clock=time.time):
         self._lock = threading.RLock()
         self._marks: dict[str, float] = {}
         self._contract_spec = contract_spec or (lambda symbol: {"multiplier": 1.0, "margin_rate": 0.10})
         self._simulation = gateway if isinstance(gateway, SimulationGateway) else SimulationGateway(
             initial_cash=initial_cash, price_source=self._marks.get, contract_spec=self._contract_spec)
         self._gateway = gateway or self._simulation
+        self._db_path = db_path
+        self._clock = clock
+        self._day_anchor: tuple[str, float] | None = None  # (上海日期, 当日起始实现盈亏)
+        self.storage_error: str | None = None
 
+    # ---------- 存储 ----------
+    @contextlib.contextmanager
+    def _db(self):
+        connection = connect_database(self._db_path)
+        try:
+            yield connection
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def _with_db(self, fn, *, required: bool):
+        try:
+            with self._db() as connection:
+                result = fn(connection)
+            self.storage_error = None
+            return result
+        except sqlite3.Error as exc:
+            self.storage_error = f"{type(exc).__name__}: {exc}"
+            if required:
+                raise ExecutionError("STORAGE_UNAVAILABLE", f"执行档案不可写，已拒绝该操作：{exc}") from exc
+            return None
+
+    def _event(self, connection, kind: str, severity: str, message: str, *, order_id: str | None = None,
+               detail: dict | None = None) -> None:
+        repo.insert_event(connection, at=self._clock(), kind=kind, severity=severity, message=message,
+                          gateway=self._gateway.name, order_id=order_id, detail=detail)
+
+    # ---------- 标记价 / 通道 ----------
     def set_mark(self, symbol: str, price: float) -> dict:
         if not isinstance(symbol, str) or not symbol:
             raise ExecutionError("BAD_SYMBOL", "缺少合约。")
@@ -34,6 +85,8 @@ class ExecutionService:
         with self._lock:
             self._marks[symbol] = value
             matched = self._simulation.retry_open_orders() if hasattr(self._simulation, "retry_open_orders") else 0
+        if matched:
+            self._sync_gateway_state()
         return {"symbol": symbol, "mark": value, "matched": matched}
 
     @property
@@ -44,6 +97,7 @@ class ExecutionService:
         with self._lock:
             previous = self._gateway
             self._gateway = gateway
+            self._day_anchor = None
             if previous is not None and previous is not gateway:
                 try:
                     previous.close()
@@ -55,38 +109,423 @@ class ExecutionService:
         from execution.ctp_gateway import CtpGateway
         base_url = str((payload or {}).get("base_url") or "http://127.0.0.1:8765")
         gateway = CtpGateway(base_url=base_url)
-        gateway.connect()  # 失败抛 ExecutionError，上层据此返回错误
+        try:
+            gateway.connect()  # 失败抛 ExecutionError，上层据此返回错误
+        except ExecutionError as exc:
+            self._with_db(lambda c: self._event(c, "CONNECT_FAILED", "warning", f"连接 CTP 网关失败：{exc}",
+                                                detail={"base_url": base_url, "code": exc.code}), required=False)
+            raise
         self.use_gateway(gateway)
+        self._with_db(lambda c: self._event(c, "CONNECT", "critical", f"已切换到 CTP 真实通道（{base_url}），后续委托将发送到期货通道",
+                                            detail={"base_url": base_url}), required=False)
         return {"status": self.status()}
 
     def use_simulation(self) -> dict:
+        was_live = self._gateway is not self._simulation
         self.use_gateway(self._simulation)
+        if was_live:
+            self._with_db(lambda c: self._event(c, "DISCONNECT", "info", "已回到本地模拟执行器"), required=False)
         return {"status": self.status()}
 
     def status(self) -> dict:
         gateway = self._gateway
-        return {"gateway": gateway.name, "connected": gateway.connected(),
-                "live": gateway.name != "simulation"}
+        halted = self.halt_state()
+        return {"gateway": gateway.name, "connected": gateway.connected(), "live": gateway.name != "simulation",
+                "halted": bool(halted.get("halted")), "halt_reason": halted.get("reason", ""),
+                "storage_error": self.storage_error}
+
+    # ---------- 风控设置 / 暂停 ----------
+    def limits(self) -> dict:
+        record = self._with_db(lambda c: repo.get_setting(c, LIMITS_KEY), required=False)
+        if record is None:
+            return {"limits": dict(DEFAULT_LIMITS), "revision": 0, "updated_at": None, "defaults": True}
+        return {"limits": {**DEFAULT_LIMITS, **record["value"]}, "revision": record["revision"],
+                "updated_at": record["updated_at"], "defaults": False}
+
+    def save_limits(self, payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            raise ExecutionError("BAD_REQUEST", "请求必须是对象。")
+        limits = validate_limits(payload.get("limits") or {})
+        expected = payload.get("expected_revision")
+        if expected is not None and (isinstance(expected, bool) or not isinstance(expected, int)):
+            raise ExecutionError("BAD_REQUEST", "expected_revision 必须是整数。")
+
+        def save(connection):
+            try:
+                record = repo.save_setting(connection, LIMITS_KEY, limits, expected_revision=expected)
+            except LookupError as exc:
+                raise ExecutionError("CONFIG_CONFLICT", str(exc)) from exc
+            self._event(connection, "LIMITS_SAVED", "info", f"风控限额已保存（版本 {record['revision']}）", detail=limits)
+            return record
+
+        record = self._with_db(save, required=True)
+        return {"limits": record["value"], "revision": record["revision"], "updated_at": record["updated_at"],
+                "defaults": False}
+
+    def halt_state(self) -> dict:
+        record = self._with_db(lambda c: repo.get_setting(c, HALT_KEY), required=False)
+        if record is None:
+            return {"halted": False, "reason": "", "at": None}
+        return {"halted": bool(record["value"].get("halted")), "reason": str(record["value"].get("reason", "")),
+                "at": record["value"].get("at")}
+
+    def set_halt(self, payload: dict) -> dict:
+        if not isinstance(payload, dict) or not isinstance(payload.get("halted"), bool):
+            raise ExecutionError("BAD_REQUEST", "halted 必须是布尔值。")
+        reason = str(payload.get("reason", "")).strip()
+        if len(reason) > 200:
+            raise ExecutionError("BAD_REQUEST", "原因不超过 200 字。")
+        if payload["halted"] and not reason:
+            raise ExecutionError("BAD_REQUEST", "暂停新增委托需要填写原因。")
+        value = {"halted": payload["halted"], "reason": reason, "at": self._clock()}
+
+        def save(connection):
+            repo.save_setting(connection, HALT_KEY, value, expected_revision=None)
+            if payload["halted"]:
+                self._event(connection, "HALT", "critical", f"已暂停新增委托：{reason}（平仓仍允许）")
+            else:
+                self._event(connection, "RESUME", "info", f"已恢复新增委托{('：' + reason) if reason else ''}")
+
+        self._with_db(save, required=True)
+        return {"halt": self.halt_state(), "status": self.status()}
+
+    # ---------- 下单 / 撤单 ----------
+    def _safe(self, fn):
+        try:
+            return fn()
+        except ExecutionError:
+            return None
+
+    def _daily_realized(self, account) -> float:
+        if account is None:
+            return 0.0
+        if self._gateway.name == "ctp":
+            return float(account.realized_pnl)  # CTP 的 close_profit 本身就是当日口径
+        today = datetime.fromtimestamp(self._clock(), SHANGHAI).strftime("%Y-%m-%d")
+        if self._day_anchor is None or self._day_anchor[0] != today:
+            self._day_anchor = (today, float(account.realized_pnl))
+        return float(account.realized_pnl) - self._day_anchor[1]
 
     def place_order(self, payload: dict) -> dict:
         request = _parse_request(payload)
-        order = self._gateway.place_order(request)
-        return {"order": order.to_dict(), "status": self.status()}
+        with self._lock:
+            gateway = self._gateway
+            status = self.status()
+            if isinstance(payload, dict) and payload.get("client_order_id"):
+                existing = self._with_db(lambda c: repo.find_order_by_client_id(c, request.client_order_id), required=True)
+                if existing:
+                    return {"order": existing, "risk": existing.get("risk_result"), "status": status, "duplicate": True}
+            account = self._safe(gateway.account)
+            positions = self._safe(gateway.positions) or []
+            reference = request.price if request.price is not None else self._marks.get(request.symbol)
+            halted = self.halt_state()
+            halted["daily_realized"] = self._daily_realized(account)
+            now = self._clock()
+            limits_record = self.limits()
+            recent = self._with_db(lambda c: repo.recent_order_times(c, now - 60), required=True) or []
+            risk = evaluate_order(request, limits=limits_record["limits"], limits_revision=limits_record["revision"],
+                                  account=account, positions=positions, reference_price=reference,
+                                  contract_spec=self._contract_spec(request.symbol), status=status, halted=halted,
+                                  recent_order_times=recent, now=now)
+            order = Order(order_id=request.client_order_id, symbol=request.symbol, direction=request.direction,
+                          offset=request.offset, volume=request.volume, price=request.price, status="PENDING",
+                          client_order_id=request.client_order_id, note=request.note, gateway=gateway.name,
+                          created_at=now, updated_at=now)
+            summary = f"{request.direction} {request.offset} {request.symbol} {request.volume} 手"
+            risk_dict = risk.to_dict()
+            if not risk.allowed:
+                order.status = "REJECTED"
+                order.reject_reason = risk.reason()
+
+                def record_block(connection):
+                    repo.upsert_order(connection, order.to_dict(), risk_result=risk_dict)
+                    self._event(connection, "RISK_BLOCK", "warning", f"风控拒绝 {summary}：{order.reject_reason}",
+                                order_id=order.order_id, detail=risk_dict)
+
+                self._with_db(record_block, required=True)
+                return {"order": order.to_dict(), "risk": risk_dict, "status": status}
+
+            # 发送前持久化意图（ORD-03）；档案不可写则不发送。
+            self._with_db(lambda c: repo.upsert_order(c, order.to_dict(), risk_result=risk_dict), required=True)
+            try:
+                placed = gateway.place_order(request)
+            except ExecutionError as exc:
+                unknown = exc.code in ("CTP_GATEWAY_UNREACHABLE",)
+                order.status = "UNKNOWN" if unknown else "REJECTED"
+                order.reject_reason = str(exc)
+                order.updated_at = self._clock()
+
+                def record_failure(connection):
+                    repo.upsert_order(connection, order.to_dict())
+                    if unknown:
+                        self._event(connection, "ORDER_UNKNOWN", "critical",
+                                    f"{summary} 发送后未收到通道回应，结果未知，请查询核实后再决定是否重发",
+                                    order_id=order.order_id, detail={"code": exc.code})
+                    else:
+                        self._event(connection, "ORDER_REJECTED", "warning", f"{summary} 被通道拒绝：{exc}",
+                                    order_id=order.order_id, detail={"code": exc.code})
+
+                self._with_db(record_failure, required=False)
+                raise
+            placed.client_order_id = request.client_order_id
+            placed.note = request.note
+            placed.created_at = now
+
+            def record_result(connection):
+                if placed.order_id != order.order_id:
+                    repo.rekey_order(connection, order.order_id, placed.order_id)
+                repo.upsert_order(connection, placed.to_dict())
+                for fill in gateway.fills():
+                    if fill.order_id == placed.order_id:
+                        repo.insert_fill(connection, fill.to_dict(), gateway=gateway.name)
+                label = STATUS_LABELS.get(placed.status, placed.status)
+                if placed.status == "REJECTED":
+                    self._event(connection, "ORDER_REJECTED", "warning", f"{summary} 被拒绝：{placed.reject_reason}",
+                                order_id=placed.order_id)
+                else:
+                    self._event(connection, "ORDER_SUBMITTED", "info",
+                                f"{summary} 已提交到{'CTP 通道' if status['live'] else '本地模拟'}，状态 {label}",
+                                order_id=placed.order_id,
+                                detail={"price": placed.price, "filled_volume": placed.filled_volume})
+
+            self._with_db(record_result, required=False)
+            return {"order": placed.to_dict(), "risk": risk_dict, "status": status}
 
     def cancel_order(self, order_id: str) -> dict:
         if not isinstance(order_id, str) or not order_id:
             raise ExecutionError("BAD_ORDER_ID", "缺少委托编号。")
-        return {"order": self._gateway.cancel_order(order_id).to_dict()}
+        with self._lock:
+            try:
+                order = self._gateway.cancel_order(order_id)
+            except ExecutionError as exc:
+                self._with_db(lambda c: self._event(c, "CANCEL_FAILED", "warning", f"撤单失败 {order_id}：{exc}",
+                                                    order_id=order_id, detail={"code": exc.code}), required=False)
+                raise
+
+            def record(connection):
+                repo.upsert_order(connection, order.to_dict())
+                self._event(connection, "CANCEL_REQUESTED", "info",
+                            f"已请求撤单 {order_id}，当前状态 {STATUS_LABELS.get(order.status, order.status)}",
+                            order_id=order_id)
+
+            self._with_db(record, required=False)
+            return {"order": order.to_dict()}
+
+    # ---------- 快照 / 同步 ----------
+    def _sync_gateway_state(self) -> dict:
+        gateway = self._gateway
+        orders = [item.to_dict() for item in gateway.list_orders()]
+        fills = [item.to_dict() for item in gateway.fills()]
+
+        def sync(connection):
+            for data in orders:
+                previous = repo.get_order(connection, data["order_id"])
+                if previous and previous["status"] == data["status"] and previous["filled_volume"] == data["filled_volume"]:
+                    continue
+                if previous:
+                    data["client_order_id"] = data.get("client_order_id") or previous.get("client_order_id")
+                    data["note"] = data.get("note") or previous.get("note") or ""
+                    data["created_at"] = previous["created_at"]
+                repo.upsert_order(connection, data)
+                if previous and data["status"] != previous["status"] and data["status"] in TERMINAL_STATUSES:
+                    severity = "info" if data["status"] == "FILLED" else "warning"
+                    self._event(connection, f"ORDER_{data['status']}", severity,
+                                f"委托 {data['order_id']} 状态变为 {STATUS_LABELS.get(data['status'], data['status'])}",
+                                order_id=data["order_id"], detail={"filled_volume": data["filled_volume"]})
+            for fill in fills:
+                repo.insert_fill(connection, fill, gateway=gateway.name)
+
+        self._with_db(sync, required=False)
+        return {"orders": orders, "fills": fills}
 
     def snapshot(self) -> dict:
-        gateway = self._gateway
-        return {
-            "status": self.status(),
-            "account": gateway.account().to_dict(),
-            "positions": [item.to_dict() for item in gateway.positions()],
-            "orders": [item.to_dict() for item in gateway.list_orders()],
-            "fills": [item.to_dict() for item in gateway.fills()],
+        with self._lock:
+            gateway = self._gateway
+            account = gateway.account()
+            positions = [item.to_dict() for item in gateway.positions()]
+            synced = self._sync_gateway_state()
+            halted = self.halt_state()
+            limits = self.limits()
+            daily = self._daily_realized(account)
+            # 通道只保留它自己接受过的委托；把当日档案里被风控拒绝、结果未知的委托合并进来，便于在一处看到全部结果。
+            today_start, _ = _date_bounds(datetime.fromtimestamp(self._clock(), SHANGHAI).strftime("%Y-%m-%d"))
+            archived = self._with_db(lambda c: repo.list_orders(c, limit=200, since=today_start), required=False) or []
+            known = {item["order_id"] for item in synced["orders"]}
+            merged = synced["orders"] + [
+                {key: item[key] for key in item if key != "risk_result"} | {"risk_blocked": bool(item.get("risk_result") and not item["risk_result"].get("allowed"))}
+                for item in archived if item["order_id"] not in known and item["gateway"] == gateway.name]
+            return {
+                "status": self.status(),
+                "account": account.to_dict(),
+                "positions": positions,
+                "orders": merged,
+                "fills": synced["fills"],
+                "risk": {
+                    "halted": halted["halted"], "halt_reason": halted["reason"], "halted_at": halted["at"],
+                    "daily_realized": daily, "daily_loss_limit": limits["limits"]["daily_loss_limit"],
+                    "margin_used": account.margin, "max_total_margin": limits["limits"]["max_total_margin"],
+                    "limits_revision": limits["revision"], "limits_defaults": limits["defaults"],
+                },
+            }
+
+    # ---------- 档案 / 事件 / 追溯 ----------
+    def orders(self, query: dict) -> dict:
+        limit = _query_int(query, "limit", 100, 1, 500)
+        status = _query_str(query, "status")
+        symbol = _query_str(query, "symbol")
+        since, until = _date_bounds(_query_str(query, "date"))
+        items = self._with_db(lambda c: repo.list_orders(c, limit=limit, status=status or None, symbol=symbol or None,
+                                                         since=since, until=until), required=True)
+        return {"orders": items}
+
+    def order_detail(self, order_id: str) -> dict:
+        def load(connection):
+            order = repo.get_order(connection, order_id)
+            if order is None:
+                raise ExecutionError("ORDER_NOT_FOUND", "档案中没有该委托。")
+            return {"order": order, "fills": repo.list_fills(connection, order_id=order_id),
+                    "events": repo.list_events(connection, order_id=order_id, limit=50)}
+
+        return self._with_db(load, required=True)
+
+    def events(self, query: dict) -> dict:
+        limit = _query_int(query, "limit", 100, 1, 500)
+        severity = _query_str(query, "severity")
+        if severity and severity not in ("info", "warning", "critical"):
+            raise ExecutionError("BAD_REQUEST", "severity 只能是 info / warning / critical。")
+        unacknowledged = _query_str(query, "unacknowledged") == "1"
+        items = self._with_db(lambda c: repo.list_events(c, limit=limit, severity=severity or None,
+                                                         unacknowledged=unacknowledged), required=True)
+        return {"events": items}
+
+    def acknowledge_event(self, event_id) -> dict:
+        try:
+            event_id = int(event_id)
+        except (TypeError, ValueError) as exc:
+            raise ExecutionError("BAD_REQUEST", "事件编号非法。") from exc
+        event = self._with_db(lambda c: repo.acknowledge_event(c, event_id, self._clock()), required=True)
+        if event is None:
+            raise ExecutionError("EVENT_NOT_FOUND", "未找到该事件。")
+        return {"event": event}
+
+    def ops_summary(self) -> dict:
+        """供运行健康面板使用的执行层摘要。"""
+        def load(connection):
+            return {
+                "open_orders": repo.count_orders(connection, statuses=OPEN_STATUSES),
+                "unknown_orders": repo.count_orders(connection, statuses=("UNKNOWN",)),
+                "unacknowledged_critical": repo.count_events(connection, severity="critical"),
+                "unacknowledged_warning": repo.count_events(connection, severity="warning"),
+            }
+
+        counts = self._with_db(load, required=False) or {}
+        return {"status": self.status(), "counts": counts, "storage_error": self.storage_error}
+
+    # ---------- 日报 ----------
+    def daily_report(self, query: dict) -> dict:
+        date_text = _query_str(query, "date") or datetime.fromtimestamp(self._clock(), SHANGHAI).strftime("%Y-%m-%d")
+        since, until = _date_bounds(date_text)
+        today = datetime.fromtimestamp(self._clock(), SHANGHAI).strftime("%Y-%m-%d")
+
+        def load(connection):
+            return (repo.list_orders(connection, limit=500, since=since, until=until),
+                    repo.list_fills(connection, since=since, until=until, limit=2000),
+                    repo.list_events(connection, limit=500, since=since))
+
+        orders, fills, events = self._with_db(load, required=True)
+        events = [event for event in events if since <= event["at"] < until]
+        status_counts: dict[str, int] = {}
+        for order in orders:
+            status_counts[order["status"]] = status_counts.get(order["status"], 0) + 1
+        by_symbol: dict[str, dict] = {}
+        turnover = 0.0
+        for fill in fills:
+            spec = self._contract_spec(fill["symbol"])
+            notional = fill["price"] * fill["volume"] * float(spec.get("multiplier", 1.0))
+            turnover += notional
+            row = by_symbol.setdefault(fill["symbol"], {"symbol": fill["symbol"], "fills": 0, "buy_volume": 0,
+                                                          "sell_volume": 0, "open_volume": 0, "close_volume": 0,
+                                                          "notional": 0.0})
+            row["fills"] += 1
+            row["buy_volume" if fill["direction"] == "LONG" else "sell_volume"] += fill["volume"]
+            row["open_volume" if fill["offset"] == "OPEN" else "close_volume"] += fill["volume"]
+            row["notional"] += notional
+        realized = None
+        if date_text == today:
+            account = self._safe(self._gateway.account)
+            realized = self._daily_realized(account) if account else None
+        report = {
+            "date": date_text,
+            "gateway": self._gateway.name,
+            "orders_total": len(orders),
+            "status_counts": status_counts,
+            "risk_blocks": sum(1 for event in events if event["kind"] == "RISK_BLOCK"),
+            "unknown_orders": status_counts.get("UNKNOWN", 0),
+            "fills_total": len(fills),
+            "fill_volume": sum(fill["volume"] for fill in fills),
+            "turnover": turnover,
+            "realized_pnl": realized,
+            "realized_note": ("当日实现盈亏按当前通道账户口径（模拟：自当日首次读取起；CTP：柜台 close_profit）"
+                              if realized is not None else "历史日期的实现盈亏未留档，只展示成交与委托统计"),
+            "by_symbol": sorted(by_symbol.values(), key=lambda row: -row["notional"]),
+            "events": [{"at": e["at"], "kind": e["kind"], "severity": e["severity"], "message": e["message"]}
+                       for e in events if e["severity"] != "info"][:50],
         }
+        report["markdown"] = _report_markdown(report)
+        return {"report": report}
+
+
+def _query_str(query: dict, key: str) -> str:
+    value = (query or {}).get(key)
+    if isinstance(value, list):
+        value = value[0] if value else ""
+    return str(value or "").strip()
+
+
+def _query_int(query: dict, key: str, default: int, low: int, high: int) -> int:
+    raw = _query_str(query, key)
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ExecutionError("BAD_REQUEST", f"{key} 必须是整数。") from exc
+    return max(low, min(high, value))
+
+
+def _date_bounds(date_text: str) -> tuple[float | None, float | None]:
+    if not date_text:
+        return None, None
+    try:
+        day = datetime.strptime(date_text, "%Y-%m-%d").replace(tzinfo=SHANGHAI)
+    except ValueError as exc:
+        raise ExecutionError("BAD_REQUEST", "日期格式应为 YYYY-MM-DD。") from exc
+    return day.timestamp(), (day + timedelta(days=1)).timestamp()
+
+
+def _report_markdown(report: dict) -> str:
+    lines = [f"# 期货执行日报 {report['date']}", "",
+             f"- 通道：{'CTP 真实通道' if report['gateway'] == 'ctp' else '本地模拟执行器'}",
+             f"- 委托 {report['orders_total']} 笔：" + "、".join(
+                 f"{STATUS_LABELS.get(k, k)} {v}" for k, v in sorted(report["status_counts"].items())) if report["orders_total"] else "- 委托 0 笔",
+             f"- 风控拒绝 {report['risk_blocks']} 笔；结果未知 {report['unknown_orders']} 笔",
+             f"- 成交 {report['fills_total']} 笔，共 {report['fill_volume']} 手，成交名义金额 {report['turnover']:,.0f}",
+             f"- 实现盈亏：{report['realized_pnl']:,.2f}" if report["realized_pnl"] is not None else "- 实现盈亏：未留档",
+             f"  （{report['realized_note']}）", ""]
+    if report["by_symbol"]:
+        lines += ["| 合约 | 成交笔数 | 买入手数 | 卖出手数 | 开仓手数 | 平仓手数 | 名义金额 |", "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+        for row in report["by_symbol"]:
+            lines.append(f"| {row['symbol']} | {row['fills']} | {row['buy_volume']} | {row['sell_volume']} | "
+                         f"{row['open_volume']} | {row['close_volume']} | {row['notional']:,.0f} |")
+        lines.append("")
+    if report["events"]:
+        lines.append("## 风险与异常事件")
+        for event in report["events"]:
+            at = datetime.fromtimestamp(event["at"], SHANGHAI).strftime("%H:%M:%S")
+            lines.append(f"- {at} [{event['severity']}] {event['message']}")
+        lines.append("")
+    lines.append("本日报由执行档案生成，模拟成交不代表真实可成交；实现盈亏口径见上文说明。")
+    return "\n".join(lines)
 
 
 def _parse_request(payload: dict) -> OrderRequest:
@@ -96,8 +535,12 @@ def _parse_request(payload: dict) -> OrderRequest:
     extra = set(payload) - allowed
     if extra:
         raise ExecutionError("BAD_REQUEST", f"委托请求包含未知字段：{', '.join(sorted(extra))}。")
+    client_order_id = payload.get("client_order_id")
+    if client_order_id not in (None, ""):
+        if not isinstance(client_order_id, str) or not 1 <= len(client_order_id) <= 64:
+            raise ExecutionError("BAD_REQUEST", "client_order_id 必须是 1 到 64 字符的字符串。")
     try:
-        request = OrderRequest(
+        kwargs = dict(
             symbol=str(payload["symbol"]),
             direction=str(payload["direction"]).upper(),
             offset=str(payload["offset"]).upper(),
@@ -105,6 +548,9 @@ def _parse_request(payload: dict) -> OrderRequest:
             price=None if payload.get("price") in (None, "") else float(payload["price"]),
             note=str(payload.get("note", "")),
         )
+        if client_order_id not in (None, ""):
+            kwargs["client_order_id"] = client_order_id
+        request = OrderRequest(**kwargs)
     except (KeyError, TypeError, ValueError) as exc:
         raise ExecutionError("BAD_REQUEST", f"委托字段非法：{exc}") from exc
     try:

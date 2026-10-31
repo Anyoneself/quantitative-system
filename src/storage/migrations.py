@@ -191,6 +191,72 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
             """,
         ),
     ),
+    (
+        7,
+        (
+            # 期货执行层的订单档案、成交回报、运行事件与风控设置（ORD-01/02、RISK-06、UI-04）。
+            """
+            CREATE TABLE execution_orders (
+                order_id TEXT PRIMARY KEY,
+                gateway TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                direction TEXT NOT NULL,
+                offset TEXT NOT NULL,
+                volume INTEGER NOT NULL CHECK (volume > 0),
+                price REAL,
+                status TEXT NOT NULL,
+                filled_volume INTEGER NOT NULL DEFAULT 0,
+                avg_fill_price REAL NOT NULL DEFAULT 0,
+                client_order_id TEXT,
+                note TEXT NOT NULL DEFAULT '',
+                reject_reason TEXT NOT NULL DEFAULT '',
+                risk_result TEXT,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """,
+            "CREATE INDEX execution_orders_created_idx ON execution_orders(created_at)",
+            "CREATE INDEX execution_orders_client_idx ON execution_orders(client_order_id)",
+            """
+            CREATE TABLE execution_fills (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                fill_key TEXT NOT NULL UNIQUE,
+                order_id TEXT NOT NULL,
+                gateway TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                direction TEXT NOT NULL,
+                offset TEXT NOT NULL,
+                volume INTEGER NOT NULL CHECK (volume > 0),
+                price REAL NOT NULL,
+                at REAL NOT NULL
+            )
+            """,
+            "CREATE INDEX execution_fills_at_idx ON execution_fills(at)",
+            "CREATE INDEX execution_fills_order_idx ON execution_fills(order_id)",
+            """
+            CREATE TABLE execution_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                at REAL NOT NULL,
+                kind TEXT NOT NULL,
+                severity TEXT NOT NULL CHECK (severity IN ('info', 'warning', 'critical')),
+                gateway TEXT NOT NULL DEFAULT '',
+                order_id TEXT,
+                message TEXT NOT NULL,
+                detail TEXT,
+                acknowledged_at REAL
+            )
+            """,
+            "CREATE INDEX execution_events_at_idx ON execution_events(at)",
+            """
+            CREATE TABLE execution_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                revision INTEGER NOT NULL CHECK (revision > 0),
+                updated_at TEXT NOT NULL
+            )
+            """,
+        ),
+    ),
 )
 
 

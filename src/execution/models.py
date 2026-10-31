@@ -11,7 +11,8 @@ from dataclasses import asdict, dataclass, field
 
 DIRECTIONS = ("LONG", "SHORT")
 OFFSETS = ("OPEN", "CLOSE")
-ORDER_STATUSES = ("PENDING", "SUBMITTED", "PARTIAL", "FILLED", "CANCELLED", "REJECTED")
+# UNKNOWN：已尝试发送但未收到通道回应（如 sidecar 超时），需人工/查询核实，不盲目重发（ORD-03）。
+ORDER_STATUSES = ("PENDING", "SUBMITTED", "PARTIAL", "FILLED", "CANCELLED", "REJECTED", "UNKNOWN")
 TERMINAL_STATUSES = frozenset({"FILLED", "CANCELLED", "REJECTED"})
 
 

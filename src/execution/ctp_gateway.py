@@ -53,6 +53,10 @@ class CtpGateway(ExecutionGateway):
             raise ExecutionError("CTP_GATEWAY_UNREACHABLE",
                                  "期货网关 sidecar 未运行或不可达；请先用 scripts/ctp_setup.sh 建环境并启动 scripts/ctp_gateway.py。") from exc
 
+    def health(self) -> dict:
+        """sidecar 的 /health 原样返回（ready / error / mode），供运行健康面板展示。"""
+        return self._call("GET", "/health")
+
     def connect(self) -> None:
         health = self._call("GET", "/health")
         if health.get("error"):

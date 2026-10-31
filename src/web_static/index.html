@@ -8,7 +8,7 @@
       content="QuantLab 提供账户总览、股票买入候选和持仓卖出建议。"
     />
     <title>QuantLab · 量化投资工作台</title>
-    <link rel="stylesheet" href="/styles.css?v=20261031-futures" />
+    <link rel="stylesheet" href="/styles.css?v=20261031-ops" />
   </head>
   <body>
     <div class="app-shell">
@@ -52,6 +52,7 @@
               <button class="nav-sub-item" type="button" data-target="overview" data-view="account">账户与持仓</button>
               <button class="nav-sub-item" type="button" data-target="overview" data-view="analytics">净值与风险</button>
               <button class="nav-sub-item" type="button" data-target="overview" data-view="market">市场环境</button>
+              <button class="nav-sub-item" type="button" data-target="overview" data-view="ops">运行与风险</button>
             </div>
           </div>
           <div class="nav-group" data-group="market">
@@ -179,6 +180,26 @@
               <p id="dashboard-source-status" role="status">尚未读取</p>
             </div>
 
+            <div class="overview-view hidden" data-view="ops">
+              <section class="ops-head">
+                <div><h2>运行健康</h2><p class="client-boundary" id="ops-summary" data-state="">尚未检查</p></div>
+                <button id="ops-refresh" class="secondary-button" type="button">重新检查</button>
+              </section>
+              <div id="ops-health-grid" class="ops-health-grid"></div>
+              <section class="ops-events" aria-label="风险与异常事件">
+                <div class="ops-events-head">
+                  <div><h2>风险与异常事件</h2><p class="client-boundary">风控拒绝、结果未知、通道切换、暂停与恢复等执行层事件；确认只表示已有人处理，不改变委托状态。</p></div>
+                  <div class="trade-fill-actions">
+                    <select id="ops-severity" aria-label="严重程度"><option value="">全部等级</option><option value="critical">严重</option><option value="warning">警告</option><option value="info">信息</option></select>
+                    <label class="client-auto"><input id="ops-unacked" type="checkbox" checked /> 只看未确认</label>
+                  </div>
+                </div>
+                <div class="table-scroll"><table class="data-table ops-events-table">
+                  <thead><tr><th>时间</th><th>等级</th><th>类型</th><th>说明</th><th>委托</th><th>操作</th></tr></thead>
+                  <tbody id="ops-events"></tbody>
+                </table></div>
+              </section>
+            </div>
             <div class="overview-view hidden" data-view="market">
             <section class="regime-hero" id="regime-panel" aria-label="市场环境">
               <div class="regime-main">
@@ -812,6 +833,39 @@
                 </form>
               </div>
               <p id="futures-message" class="client-boundary" role="status">期货委托默认走本地模拟撮合。切换到 CTP 网关需先启动 sidecar（scripts/ctp_gateway.py）；连接失败不会自动回落，真实委托每笔都需确认。</p>
+              <section class="futures-risk" id="futures-risk" aria-label="下单前风控与暂停" data-halted="false">
+                <div class="futures-risk-head">
+                  <div><h2>下单前风控</h2><p class="client-boundary" id="futures-risk-summary">限额尚未读取</p></div>
+                  <div class="trade-fill-actions">
+                    <button id="futures-halt" class="secondary-button" type="button">暂停新增委托</button>
+                    <button id="futures-resume" class="secondary-button hidden" type="button">恢复新增委托</button>
+                    <button id="futures-limits-toggle" class="text-button" type="button" aria-expanded="false" aria-controls="futures-limits-form">编辑限额</button>
+                  </div>
+                </div>
+                <div class="futures-risk-gauges">
+                  <div><span>当日实现盈亏 / 停机线</span><strong id="futures-daily-pnl">--</strong></div>
+                  <div><span>占用保证金 / 上限</span><strong id="futures-margin-usage">--</strong></div>
+                  <div><span>限额版本</span><strong id="futures-limits-revision">--</strong></div>
+                </div>
+                <div id="futures-halt-form" class="futures-halt-form hidden">
+                  <label><span>暂停原因（必填）</span><input id="futures-halt-reason" maxlength="200" placeholder="例如：行情异常，等待核实" /></label>
+                  <button id="futures-halt-confirm" class="primary-button" type="button">确认暂停</button>
+                  <button id="futures-halt-cancel" class="secondary-button" type="button">取消</button>
+                </div>
+                <form id="futures-limits-form" class="futures-limits hidden">
+                  <label><span>单笔最大手数</span><input id="limit-max-order-volume" type="number" min="1" max="100000" step="1" required /></label>
+                  <label><span>单合约单边持仓上限（手）</span><input id="limit-max-position-volume" type="number" min="1" max="100000" step="1" required /></label>
+                  <label><span>占用保证金上限</span><input id="limit-max-total-margin" type="number" min="1" step="0.01" required /></label>
+                  <label><span>当日亏损停机线</span><input id="limit-daily-loss" type="number" min="1" step="0.01" required /></label>
+                  <label><span>每分钟最多委托数</span><input id="limit-rate" type="number" min="1" max="100000" step="1" required /></label>
+                  <label><span>白名单（逗号分隔，留空不限）</span><input id="limit-whitelist" maxlength="800" placeholder="rb, SHFE.hc2601" /></label>
+                  <label class="client-auto futures-limits-check"><input id="limit-live-limit-only" type="checkbox" /> 真实通道只允许限价单</label>
+                  <div class="trade-fill-actions futures-limits-actions">
+                    <button id="futures-limits-save" class="primary-button" type="submit">保存限额</button>
+                    <button id="futures-limits-cancel" class="secondary-button" type="button">取消</button>
+                  </div>
+                </form>
+              </section>
               <div class="trade-account-strip futures-account-strip">
                 <div><span>账户权益</span><strong id="futures-balance">--</strong></div>
                 <div><span>可用资金</span><strong id="futures-available">--</strong></div>
@@ -838,6 +892,7 @@
                     <button id="futures-submit" class="primary-button" type="submit">提交模拟委托</button>
                   </form>
                   <p id="futures-error" class="error-state hidden" role="alert"></p>
+                  <div id="futures-risk-result" class="futures-risk-result hidden" aria-live="polite"></div>
                   <form id="futures-mark-form" class="futures-mark" aria-label="模拟标记价">
                     <p class="futures-mark-title">模拟标记价：模拟执行器按此价撮合市价单与挂单（真实通道不需要）</p>
                     <label><span>合约（留空用上方合约）</span><input id="futures-mark-symbol" maxlength="32" placeholder="rb2601" /></label>
@@ -866,6 +921,45 @@
                   <thead><tr><th>时间</th><th>合约</th><th>方向</th><th>开平</th><th>手数</th><th>价格</th></tr></thead>
                   <tbody id="futures-fills"></tbody>
                 </table></div>
+              </section>
+              <section class="trade-holdings futures-order-detail hidden" id="futures-order-detail" aria-label="委托追溯">
+                <div class="futures-risk-head">
+                  <div><h2>委托追溯 <small id="futures-order-detail-id" class="futures-order-id"></small></h2><p class="client-boundary" id="futures-order-detail-summary">--</p></div>
+                  <button id="futures-order-detail-close" class="text-button" type="button">收起</button>
+                </div>
+                <div class="futures-detail-grid">
+                  <div><h3>风控检查</h3><ul id="futures-detail-checks" class="futures-checks"></ul></div>
+                  <div><h3>成交</h3><ul id="futures-detail-fills" class="futures-detail-list"></ul></div>
+                  <div><h3>事件</h3><ul id="futures-detail-events" class="futures-detail-list"></ul></div>
+                </div>
+              </section>
+              <section class="trade-holdings" aria-label="委托档案">
+                <div class="futures-risk-head">
+                  <div><h2>委托档案</h2><p class="client-boundary">按日期与状态查询持久化的委托记录，含风控拒绝与结果未知的委托；重启后仍可查。</p></div>
+                  <form id="futures-history-form" class="futures-inline-form">
+                    <input id="futures-history-date" type="date" aria-label="日期" />
+                    <select id="futures-history-status" aria-label="状态">
+                      <option value="">全部状态</option><option value="SUBMITTED">已报</option><option value="PARTIAL">部分成交</option>
+                      <option value="FILLED">全部成交</option><option value="CANCELLED">已撤单</option><option value="REJECTED">已拒绝</option><option value="UNKNOWN">结果未知</option>
+                    </select>
+                    <button class="secondary-button" type="submit">查询</button>
+                  </form>
+                </div>
+                <div class="table-scroll"><table class="data-table">
+                  <thead><tr><th>编号</th><th>合约</th><th>方向</th><th>开平</th><th>手数</th><th>价格</th><th>状态</th><th>已成交</th><th>操作</th></tr></thead>
+                  <tbody id="futures-history"><tr><td colspan="9" class="futures-empty">选择条件后查询</td></tr></tbody>
+                </table></div>
+              </section>
+              <section class="trade-holdings" aria-label="执行日报">
+                <div class="futures-risk-head">
+                  <div><h2>执行日报</h2><p class="client-boundary">按执行档案统计当日委托、成交、风控拒绝与实现盈亏，可下载 Markdown。</p></div>
+                  <form id="futures-report-form" class="futures-inline-form">
+                    <input id="futures-report-date" type="date" aria-label="日报日期" />
+                    <button class="secondary-button" type="submit">生成日报</button>
+                    <button id="futures-report-download" class="secondary-button" type="button" disabled>下载 Markdown</button>
+                  </form>
+                </div>
+                <div id="futures-report" class="futures-report hidden"></div>
               </section>
             </section>
           </section>
@@ -1545,10 +1639,11 @@
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
     <script src="/app.js?v=20261030-fill"></script>
     <script src="/insight.js?v=20261030-insight"></script>
-    <script src="/sidebar.js?v=20261031-futures"></script>
+    <script src="/sidebar.js?v=20261031-ops"></script>
     <script src="/client.js"></script>
     <script src="/trade.js"></script>
     <script src="/futures.js"></script>
+    <script src="/ops.js"></script>
     <script src="/automation.js"></script>
     <script src="/experiments.js"></script>
     <script src="/paper.js"></script>

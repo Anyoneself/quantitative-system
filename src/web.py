@@ -31,6 +31,7 @@ from analysis.scan_archive import start_daily_scan_scheduler
 from execution.service import ExecutionService
 from execution.gateway import ExecutionError
 from execution.contracts import contract_spec as futures_contract_spec
+from api.ops import build_ops_health
 from data.industry import INDUSTRIES
 from analysis.scanner import parse_symbols, scan_top_stocks
 from analysis.regime import load_market_regime, regime_payload
@@ -158,9 +159,8 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
         if path == "/api/portfolios":
             self._handle_create_portfolio()
             return
-        if path in ("/api/execution/order", "/api/execution/cancel", "/api/execution/mark",
-                    "/api/execution/connect", "/api/execution/disconnect"):
-            self._handle_execution(path.rsplit("/", 1)[1])
+        if path.startswith("/api/execution/"):
+            self._handle_execution(path, mutation=True)
             return
         portfolio_route = _portfolio_route(path)
         if portfolio_route and portfolio_route[1] == "transactions":
@@ -186,11 +186,11 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
         if path == "/api/health":
             self._handle_health()
             return
-        if path == "/api/execution/snapshot":
-            self._handle_execution("snapshot")
+        if path.startswith("/api/execution/"):
+            self._handle_execution(path, mutation=False, query=parse_qs(parsed.query))
             return
-        if path == "/api/execution/status":
-            self._handle_execution("status")
+        if path == "/api/ops/health":
+            self._handle_ops_health()
             return
         if path == "/api/market-regime":
             force = parse_qs(parsed.query).get("refresh", ["0"])[0] == "1"
@@ -467,41 +467,47 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
         except ValueError as exc:
             self._send_json({"ok": False, "error": str(exc)}, status=400)
 
-    def _handle_execution(self, action: str) -> None:
+    def _handle_execution(self, path: str, *, mutation: bool, query: dict | None = None) -> None:
         service = getattr(self.server, "execution_service", None)
         if service is None:
             self._send_json({"ok": False, "error": "执行服务未初始化。"}, status=503)
             return
         try:
-            if action == "snapshot":
-                self._send_json({"ok": True, **service.snapshot()})
-                return
-            if action == "status":
-                self._send_json({"ok": True, "status": service.status()})
-                return
-            try:
-                payload = self._read_json()
-            except json.JSONDecodeError:
-                if action in ("connect", "disconnect"):
-                    payload = {}
-                else:
-                    raise
-            if action == "order":
-                self._send_json({"ok": True, **service.place_order(payload)})
-            elif action == "cancel":
-                self._send_json({"ok": True, **service.cancel_order(payload.get("order_id"))})
-            elif action == "mark":
-                self._send_json({"ok": True, **service.set_mark(payload.get("symbol"), payload.get("price"))})
-            elif action == "connect":
-                self._send_json({"ok": True, **service.connect_live(payload)})
-            elif action == "disconnect":
-                self._send_json({"ok": True, **service.use_simulation()})
+            # 只接受同源本机访问（与研究接口一致），不要求令牌；真实委托仍需页面逐笔确认。
+            validate_research_request(self.headers, mutation=False, token="")
+        except BridgeError as exc:
+            self._send_json({"ok": False, "error": str(exc), "code": exc.code}, status=403)
+            return
+        parts = [part for part in path.split("/")[3:] if part]
+        try:
+            if mutation:
+                try:
+                    payload = self._read_json()
+                except json.JSONDecodeError:
+                    if parts[:1] in (["connect"], ["disconnect"]) or (len(parts) == 3 and parts[2] == "ack"):
+                        payload = {}
+                    else:
+                        raise
+                result = _execution_mutation(service, parts, payload)
             else:
-                self._send_json({"ok": False, "error": "未知的执行操作。"}, status=404)
+                result = _execution_query(service, parts, query or {})
+            if result is None:
+                self._send_json({"ok": False, "error": "未知的执行接口。"}, status=404)
+                return
+            self._send_json({"ok": True, **result})
         except ExecutionError as exc:
-            self._send_json({"ok": False, "error": str(exc), "code": exc.code}, status=422)
+            status = {"CONFIG_CONFLICT": 409, "ORDER_NOT_FOUND": 404, "EVENT_NOT_FOUND": 404,
+                      "STORAGE_UNAVAILABLE": 503}.get(exc.code, 422)
+            self._send_json({"ok": False, "error": str(exc), "code": exc.code}, status=status)
         except json.JSONDecodeError:
             self._send_json({"ok": False, "error": "请求不是有效 JSON。"}, status=400)
+
+    def _handle_ops_health(self) -> None:
+        try:
+            self._send_json(build_ops_health(self.server))
+        except Exception as exc:  # noqa: BLE001 - 健康检查自身失败也要给出明确响应
+            self.log_error("运行健康检查失败：%s", exc)
+            self._send_json({"ok": False, "error": f"运行健康检查失败：{exc}"}, status=500)
 
     def _handle_health(self) -> None:
         try:
@@ -721,6 +727,44 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
             return
+
+
+def _execution_query(service, parts: list[str], query: dict):
+    if parts == ["snapshot"]:
+        return service.snapshot()
+    if parts == ["status"]:
+        return {"status": service.status()}
+    if parts == ["orders"]:
+        return service.orders(query)
+    if len(parts) == 2 and parts[0] == "orders":
+        return service.order_detail(parts[1])
+    if parts == ["events"]:
+        return service.events(query)
+    if parts == ["risk"]:
+        return {"risk": service.limits(), "halt": service.halt_state()}
+    if parts == ["report"]:
+        return service.daily_report(query)
+    return None
+
+
+def _execution_mutation(service, parts: list[str], payload: dict):
+    if parts == ["order"]:
+        return service.place_order(payload)
+    if parts == ["cancel"]:
+        return service.cancel_order(payload.get("order_id"))
+    if parts == ["mark"]:
+        return service.set_mark(payload.get("symbol"), payload.get("price"))
+    if parts == ["connect"]:
+        return service.connect_live(payload)
+    if parts == ["disconnect"]:
+        return service.use_simulation()
+    if parts == ["risk"]:
+        return {"risk": service.save_limits(payload)}
+    if parts == ["halt"]:
+        return service.set_halt(payload)
+    if len(parts) == 3 and parts[0] == "events" and parts[2] == "ack":
+        return service.acknowledge_event(parts[1])
+    return None
 
 
 def _normalize_symbol(symbol: str) -> str:

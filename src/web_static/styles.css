@@ -3265,3 +3265,87 @@ body.sidebar-collapsed .data-source-note { justify-content: center; padding: 10p
   .futures-mark { grid-template-columns: 1fr; }
   .futures-channel-actions input { min-width: 0; width: 100%; }
 }
+
+/* ---------- 期货交易：风控面板、追溯、档案、日报（2026-10-31） ---------- */
+.futures-risk { padding: 16px 0 4px; border-top: 1px solid var(--line); }
+.futures-risk[data-halted="true"] { background: linear-gradient(90deg, rgba(217, 58, 47, 0.06), transparent 60%); border-radius: 10px; padding-inline: 12px; }
+.futures-risk-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: start; gap: 12px 24px; }
+.futures-risk-head h2 { margin: 0 0 6px; font-size: 16px; }
+.futures-risk-head h3 { margin: 0 0 8px; font-size: 13.5px; }
+.futures-risk-head .client-boundary { margin: 0; }
+.futures-risk-gauges { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin: 14px 0 6px; }
+.futures-risk-gauges > div { display: grid; gap: 6px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+.futures-risk-gauges span { font-size: 12px; color: var(--text-soft); }
+.futures-risk-gauges strong { font-size: 15px; overflow-wrap: anywhere; }
+.futures-limits, .futures-halt-form { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px 16px; margin: 12px 0 8px; padding: 16px; border: 1px dashed var(--line); border-radius: 10px; }
+.futures-limits label, .futures-halt-form label { display: grid; gap: 6px; font-size: 12.5px; color: var(--text-soft); min-width: 0; }
+.futures-limits input:not([type="checkbox"]), .futures-halt-form input, .futures-inline-form input, .futures-inline-form select { width: 100%; min-width: 0; height: 40px; border: 1px solid var(--line); border-radius: 5px; background: #fff; color: var(--text); padding: 0 12px; }
+.futures-limits-check { align-self: end; }
+.futures-limits-actions { grid-column: 1 / -1; margin: 0; }
+.futures-halt-form { grid-template-columns: minmax(0, 2fr) auto auto; align-items: end; }
+.futures-risk-result { margin-top: 12px; padding: 12px 14px; border-radius: 10px; background: var(--surface); border: 1px solid var(--line); font-size: 12.5px; }
+.futures-risk-result > strong[data-allowed="false"] { color: var(--up); }
+.futures-risk-result > strong[data-allowed="true"] { color: var(--blue); }
+.futures-checks { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 4px; }
+.futures-checks li { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 8px; align-items: baseline; font-size: 12.5px; }
+.futures-checks li::before { content: ""; }
+.futures-checks li strong { font-weight: 600; }
+.futures-checks li[data-passed="true"] strong { color: var(--down); }
+.futures-checks li[data-passed="false"] strong { color: var(--up); }
+.futures-checks li[data-passed="false"] span { color: var(--up); }
+.futures-row-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.futures-detail-button { padding: 0; font-size: 12.5px; }
+.futures-detail-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; margin-top: 12px; }
+.futures-detail-list { margin: 0; padding-left: 18px; font-size: 12.5px; line-height: 1.7; }
+.futures-detail-list li[data-severity="warning"] { color: var(--amber); }
+.futures-detail-list li[data-severity="critical"] { color: var(--up); }
+.futures-inline-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0; }
+.futures-inline-form input, .futures-inline-form select { width: auto; min-width: 150px; }
+.futures-report { margin-top: 12px; display: grid; gap: 12px; }
+.futures-report-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px; }
+.futures-report-grid > div { display: grid; gap: 6px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+.futures-report-grid span { font-size: 12px; color: var(--text-soft); }
+.futures-report-grid strong { font-size: 15px; overflow-wrap: anywhere; }
+.futures-report-events { margin: 0; padding-left: 18px; font-size: 12.5px; line-height: 1.7; }
+.futures-report-events li[data-severity="warning"] { color: var(--amber); }
+.futures-report-events li[data-severity="critical"] { color: var(--up); }
+#futures-view .trade-holdings .futures-risk-head + .table-scroll { margin-top: 12px; }
+
+/* ---------- 总览：运行与风险 ---------- */
+.ops-head, .ops-events-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: start; gap: 12px 24px; }
+.ops-head h2, .ops-events-head h2 { margin: 0 0 6px; font-size: 16px; }
+.ops-head .client-boundary, .ops-events-head .client-boundary { margin: 0; }
+#ops-summary[data-state="critical"] { color: var(--up); }
+#ops-summary[data-state="warning"] { color: var(--amber); }
+#ops-summary[data-state="ok"] { color: var(--down); }
+.ops-health-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin: 18px 0 28px; }
+.ops-card { display: grid; gap: 8px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); min-width: 0; }
+.ops-card-head { display: flex; align-items: center; gap: 10px; }
+.ops-card-head strong { flex: 1; font-size: 14px; }
+.ops-card p { margin: 0; font-size: 12.5px; color: var(--text-soft); line-height: 1.6; overflow-wrap: anywhere; }
+.ops-card .status-dot { background: var(--muted); box-shadow: none; }
+.ops-card[data-state="ok"] .status-dot { background: var(--down); }
+.ops-card[data-state="warning"] .status-dot { background: var(--amber); }
+.ops-card[data-state="critical"] .status-dot { background: var(--up); }
+.ops-card[data-state="critical"] { border-color: rgba(217, 58, 47, 0.45); }
+.ops-card[data-state="warning"] { border-color: rgba(183, 121, 31, 0.45); }
+.ops-state, .ops-severity { font-size: 11.5px; padding: 2px 8px; border-radius: 999px; background: var(--surface-2, #eef1f6); color: var(--text-soft); white-space: nowrap; }
+.ops-card[data-state="ok"] .ops-state, .ops-severity[data-severity="info"] { color: var(--down); background: var(--down-soft, #e6f6ef); }
+.ops-card[data-state="warning"] .ops-state, .ops-severity[data-severity="warning"] { color: var(--amber); background: #fbf1dd; }
+.ops-card[data-state="critical"] .ops-state, .ops-severity[data-severity="critical"] { color: var(--up); background: var(--up-soft, #fbe7e5); }
+.ops-events { padding-top: 20px; border-top: 1px solid var(--line); }
+.ops-events .table-scroll { margin-top: 12px; }
+.ops-events-table { min-width: 720px; }
+.ops-events-table tr[data-severity="critical"] td:nth-child(4) { color: var(--up); }
+.ops-ack { min-height: 30px; padding: 0 12px; font-size: 12.5px; }
+#ops-severity { height: 36px; border: 1px solid var(--line); border-radius: 5px; background: #fff; color: var(--text); padding: 0 10px; }
+@media (max-width: 900px) {
+  .futures-risk-gauges, .futures-limits, .futures-detail-grid { grid-template-columns: 1fr 1fr; }
+  .futures-halt-form { grid-template-columns: 1fr; }
+  .futures-report-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .ops-health-grid { grid-template-columns: 1fr 1fr; }
+}
+@media (max-width: 600px) {
+  .futures-risk-gauges, .futures-limits, .futures-detail-grid, .ops-health-grid { grid-template-columns: 1fr; }
+  .futures-report-grid { grid-template-columns: 1fr 1fr; }
+}

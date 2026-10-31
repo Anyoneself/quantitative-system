@@ -97,6 +97,38 @@ web.py ──> execution/service.py：ExecutionService（持有当前网关、�
                                         凭据只在 sidecar 进程环境变量中，主系统不保存
 ```
 
+### 交易闭环：风控、档案、事件与日报
+
+```text
+POST /api/execution/order
+  |
+  v
+execution/service.py.place_order
+  |-- 幂等：client_order_id 已在档案 → 直接返回原委托（ORD-03 防重复）
+  |-- 读取账户 / 持仓 / 标记价 / 通道状态 / 暂停状态 / 近 1 分钟委托数
+  |-- execution/risk.py.evaluate_order（RISK-01/03/05，逐项留痕 RISK-06）
+  |     暂停新增（平仓放行）· 通道已连接 · 白名单 · 单笔手数 · 单合约持仓 / 可平手数
+  |     保证金（估算 ≤ 可用且占用后 ≤ 上限）· 当日亏损停机线 · 委托频率 · 真实通道只限价
+  |-- 未通过 → execution_orders(REJECTED, risk_result) + execution_events(RISK_BLOCK) ，不发送
+  |-- 通过   → 先写 execution_orders(PENDING)（档案不可写则拒绝发送），再 gateway.place_order
+  |            通道无回应 → 状态 UNKNOWN + 严重事件，不自动重发；通道拒绝 → REJECTED + 警告事件
+  |            成功 → 以通道编号重写档案、写入成交（fill_key 去重，ORD-04）、ORDER_SUBMITTED 事件
+  v
+storage/execution_repository.py --> SQLite 迁移 7：execution_orders / execution_fills / execution_events / execution_settings
+
+GET /api/execution/snapshot   通道实时账户、持仓、委托、成交 + 当日档案中被拒绝/未知的委托 + 风控摘要
+GET /api/execution/orders[/id] 档案查询（日期 / 状态 / 合约）与单笔追溯（风控结果、成交、事件）
+GET/POST /api/execution/risk  限额读取 / 乐观版本保存（CONFIG_CONFLICT 时拒绝覆盖）
+POST /api/execution/halt      暂停新增 / 恢复（需原因，写 critical / info 事件）
+GET /api/execution/events, POST /api/execution/events/<id>/ack   事件列表与人工确认
+GET /api/execution/report?date=  日报：委托 / 成交 / 风控拒绝 / 结果未知 / 名义金额 / 实现盈亏 + Markdown
+GET /api/ops/health           api/ops.py：数据库、执行层、CTP sidecar、榜单调度、研究进程、后台观察、市场环境、只读桥
+```
+
+限额默认值只用于首次展示并在页面标明“未保存”，不代表适合用户；暂停新增只阻断开仓，平仓与撤单仍允许；
+事件确认只表示有人处理，不改变委托状态。`/api/execution/*` 与研究接口一样只接受同源本机访问。
+前端：`futures.js` 的风控面板 / 委托追溯 / 档案 / 日报，`ops.js` 的总览「运行与风险」视图（健康卡片 + 事件中心）。
+
 执行层数据模型（`execution/models.py`）统一为期货口径：方向 LONG/SHORT 指本笔委托的买卖方向，开平 OPEN/CLOSE，手数为正整数；平多用 SHORT、平空用 LONG。主环境是 Python 3.14，tqsdk 没有对应轮子，所以真实通道只能放在 3.12 sidecar；sidecar 把 tqsdk 的 ALIVE/FINISHED、volume_left、is_error 映射成本系统的委托状态，并在上期所/能源中心平仓时自动区分平今平昨。真实委托在前端每笔都要确认；股票侧的同花顺桥与期货执行层互不调用。
 
 ## 启动与组件关系
@@ -172,7 +204,8 @@ quantitative-system/
 │   │   ├── gateway.py               # ExecutionGateway 抽象接口与 SimulationGateway 本地撮合（限价穿越、市价按标记价、T+0、保证金与实现盈亏、挂单重撮合）
 │   │   ├── contracts.py             # 常见期货品种的合约乘数与近似保证金率，按品种前缀匹配，供模拟估算
 │   │   ├── ctp_gateway.py           # CtpGateway：经本机 HTTP 调用 tqsdk sidecar，映射委托状态/持仓/账户/成交；不可达时报错不回落
-│   │   └── service.py               # ExecutionService：持有当前网关、标记价、下单/撤单/快照、显式 connect_live / use_simulation
+│   │   ├── risk.py                  # 下单前风控：限额校验、暂停新增、保证金/持仓/频率/白名单/当日亏损逐项检查并返回可解释结果
+│   │   └── service.py               # ExecutionService：持有当前网关、标记价、风控门禁、意图先落库再发送、档案/事件/追溯/日报、显式 connect_live / use_simulation
 │   ├── desktop/                    # 仅在本机开放的同花顺只读连接
 │   │   ├── __init__.py              # 本机连接包标识
 │   │   ├── macos.py                 # 固定客户端启动、版本和权限检查、隔离进程内的只读辅助功能采集；trade-form / fill-order 动作转交 trade_form.py
@@ -240,27 +273,30 @@ quantitative-system/
 │   │   ├── models.py                # 证券、日线、组合、交易、持仓与净值记录对象
 │   │   ├── market_repository.py      # 证券主数据和标准化日线的校验、读取与保存
 │   │   ├── portfolio_repository.py   # 组合、交易流水、持仓和净值的数据库读写
-│   │   └── research_repository.py    # 研究数据目录、不可覆盖策略版本、任务状态及后台观察配置
+│   │   ├── research_repository.py    # 研究数据目录、不可覆盖策略版本、任务状态及后台观察配置
+│   │   └── execution_repository.py   # 期货执行档案：委托 upsert/改键、成交去重写入、事件与确认、风控设置的乐观版本保存
 │   ├── api/                        # Web 请求校验与业务响应组装
 │   │   ├── __init__.py              # 接口包标识
 │   │   ├── portfolio.py             # 组合、交易、行情刷新、仪表盘与风险响应
 │   │   ├── research.py              # 单股模型验证与回测请求处理
 │   │   ├── experiments.py           # 组合实验请求、历史报告读取与归档完整性校验
 │   │   ├── paper.py                 # 本机前向创建、追加行情、运行控制与预期版本校验、完整只读视图
-│   │   └── workbench.py             # 研究同源及令牌校验、数据/版本/任务/比较/后台观察接口
+│   │   ├── workbench.py             # 研究同源及令牌校验、数据/版本/任务/比较/后台观察接口
+│   │   └── ops.py                   # 运行健康汇总：数据库、执行层与 sidecar、榜单调度、研究进程、后台观察、市场环境、只读桥分项状态
 │   ├── output/                     # 分析结果格式化
 │   │   ├── __init__.py              # 输出包标识
 │   │   └── formatter.py             # 买入观察和卖出风险结果的文本与 JSON 输出
 │   └── web_static/                 # 原生 Web 前端
-│       ├── index.html              # 六个主分区及五个研究子页；总览拆为账户与持仓 / 净值与风险 / 市场环境三个视图；买入卖出页内含期货交易子视图；侧栏分组带子项；手工账本隐藏且不可交互
+│       ├── index.html              # 六个主分区及五个研究子页；总览拆为账户与持仓 / 净值与风险 / 市场环境 / 运行与风险四个视图；买入卖出页内含期货交易子视图；侧栏分组带子项；手工账本隐藏且不可交互
 │       ├── styles.css              # 设计令牌（A 股红涨绿跌、墨蓝侧栏）、页面样式、布局与响应式适配，末尾为 2026-10 刷新层
 │       ├── app.js                  # 主导航与研究子页、单股验证回测、榜单详情、持仓建议及图表（K 线红涨绿跌）
 │       ├── insight.js              # 市场环境面板与迷你走势、榜单结论分布、评分归因条、置信度、交易计划与相对强弱渲染
-│       ├── sidebar.js              # 左侧导航：分组折叠、子项直达（研究子页 / 榜单与个股 / 总览三个独立视图 / 买卖页的股票买卖与期货交易两个子视图）、顶栏面包屑、收窄模式、市场脉搏迷你走势与扫描进度；页内不再有搜索框与切换标签
+│       ├── sidebar.js              # 左侧导航：分组折叠、子项直达（研究子页 / 榜单与个股 / 总览四个独立视图含运行与风险 / 买卖页的股票买卖与期货交易两个子视图）、顶栏面包屑、收窄模式、市场脉搏迷你走势与扫描进度；页内不再有搜索框与切换标签
 │       ├── experiments.js          # 独立组合实验、报告与共享图表、来源版本及前向入口
 │       ├── client.js               # 设置页连接与权限、可见页自动同步、风险/建议轮询及过期阻断
 │       ├── trade.js                # 买卖表单、草稿核对与失效、逐字段复制、交易页探测与“填入同花顺、人工确认”，不提交交易
-│       ├── futures.js              # 期货交易子视图：通道状态与显式切换（本地模拟 / CTP 网关）、下单撤单、模拟标记价、账户/持仓/委托/成交快照与轮询，真实委托逐笔确认
+│       ├── futures.js              # 期货交易子视图：通道切换、下单前风控面板（限额编辑、暂停/恢复）、下单撤单与逐项风控结果、标记价、快照轮询、委托追溯、档案查询、执行日报下载
+│       ├── ops.js                  # 总览「运行与风险」视图：分项运行健康卡片与风险异常事件中心（等级筛选、人工确认、15 秒轮询）
 │       ├── automation.js           # 实盘配置表单、接入检查与未保存输入保护，启动按钮不可用
 │       ├── paper.js                # 前向模拟创建、推进、暂停恢复、证据报告及来源实验
 │       └── workbench.js            # 数据导入采集、数字参数配置、版本保存、异步任务、实验比较及后台观察控制
@@ -303,7 +339,7 @@ data/
 │   ├── .worker.lock                # 单个持久研究队列执行者锁
 │   └── .observers.lock             # 后台观察配置的协调进程锁；每会话仍由 .watch.lock 保护
 ├── app/
-│   ├── quantitative_system.db      # 行情与账本，以及 research_datasets/strategies/jobs/observers 元数据
+│   ├── quantitative_system.db      # 行情与账本、research_* 元数据，以及期货执行档案 execution_orders/fills/events/settings
 │   ├── live_automation.json         # 用户保存的实盘规则草案及版本；不含凭据、运行状态或交易授权
 │   └── .live-plan.lock              # 实盘规则草案写入互斥锁
 ├── raw/
