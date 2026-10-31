@@ -8,7 +8,7 @@
       content="QuantLab 提供账户总览、股票买入候选和持仓卖出建议。"
     />
     <title>QuantLab · 量化投资工作台</title>
-    <link rel="stylesheet" href="/styles.css?v=20261031-tabs" />
+    <link rel="stylesheet" href="/styles.css?v=20261031-cache" />
   </head>
   <body>
     <div class="app-shell">
@@ -206,7 +206,10 @@
               <section class="ops-data" aria-label="数据健康" data-ops-tab="data">
                 <div class="ops-events-head">
                   <div><h2>数据健康</h2><p class="client-boundary">本地日线、榜单归档、市场环境、原始响应、行业缓存与前向模拟会话的覆盖范围与最新时点；缓存与历史数据明确标识。</p></div>
-                  <button id="ops-data-refresh" class="secondary-button" type="button">重新检查</button>
+                  <div class="trade-fill-actions">
+                    <button id="ops-bars-refresh" class="secondary-button" type="button">立即刷新日线库</button>
+                    <button id="ops-data-refresh" class="secondary-button" type="button">重新检查</button>
+                  </div>
                 </div>
                 <div id="ops-data-grid" class="ops-health-grid"></div>
               </section>
@@ -702,6 +705,7 @@
                         <span id="stock-code">--</span>
                         <span id="stock-name">--</span>
                         <span id="stock-date">--</span>
+                        <span id="stock-data-source" class="stock-data-source"></span>
                         <a id="stock-link" href="#" target="_blank" rel="noreferrer">查看行情 ↗</a>
                       </p>
                       <h2 id="headline">--</h2>
@@ -1868,7 +1872,7 @@
       <div class="help-body" id="help-body"></div>
     </aside>
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
-    <script src="/app.js?v=20261030-fill"></script>
+    <script src="/app.js?v=20261031-cache"></script>
     <script src="/insight.js?v=20261030-insight"></script>
     <script src="/sidebar.js?v=20261031-tabs"></script>
     <script src="/client.js"></script>

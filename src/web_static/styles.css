@@ -3488,3 +3488,9 @@ body.sidebar-collapsed .data-source-note { justify-content: center; padding: 10p
 .futures-channel-mini[data-live="true"] { color: var(--up); background: var(--up-soft, #fdeceb); }
 #futures-message { margin-top: 14px; }
 .overview-view[data-view="guide"] .guide-panel { margin-top: 4px; }
+
+/* ---------- 单股分析数据来源标识 ---------- */
+.stock-data-source { margin-left: 8px; padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; color: var(--text-soft); background: var(--surface-2, #eef1f6); text-transform: none; letter-spacing: 0; }
+.stock-data-source:empty { display: none; }
+.stock-data-source[data-source="live"] { color: var(--blue); background: #e8eefc; }
+.stock-data-source[data-source="stale-cache"] { color: var(--amber); background: #fbf1dd; }

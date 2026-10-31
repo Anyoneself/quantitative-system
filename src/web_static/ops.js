@@ -332,6 +332,19 @@ document.querySelector("#ops-scheduler-run").addEventListener("click", async () 
 });
 
 document.querySelector("#ops-data-refresh").addEventListener("click", () => loadOpsView());
+document.querySelector("#ops-bars-refresh").addEventListener("click", async () => {
+  const button = document.querySelector("#ops-bars-refresh");
+  button.disabled = true;
+  try {
+    const payload = await requestJson("/api/ops/bars-refresh", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    showToast(payload.started ? `已开始后台刷新 ${payload.targets} 个标的的日线` : (payload.note || "刷新未开始"));
+    window.setTimeout(loadOpsView, 3000);
+  } catch (error) {
+    showToast(`刷新失败：${error.message}`);
+  } finally {
+    button.disabled = false;
+  }
+});
 document.querySelector("#ops-refresh").addEventListener("click", () => loadOpsView());
 document.querySelector("#ops-severity").addEventListener("change", () => loadOpsView());
 document.querySelector("#ops-unacked").addEventListener("change", () => loadOpsView());

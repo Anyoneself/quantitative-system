@@ -42,8 +42,10 @@
 ```text
 公开日线（腾讯前复权）           沪深300 日线（新浪）
       |                                 |
+      +---> data/bar_cache.py：先读 SQLite daily_bars，新鲜直接用；缺失/过期/强制刷新才联网并回写
+      |     data/daily_refresh.py：每个交易日 07:50 刷新最近用过的标的 + 持仓 + 自选 + 股票池
       v                                 v
-indicators.py / patterns.py       regime.py --15 分钟缓存--> MarketRegime
+indicators.py / patterns.py       regime.py --15 分钟内存缓存 + 同一日线缓存--> MarketRegime
 ml_model.py（九种算法）                 |      趋势 上行/震荡/下行 · 波动 高/中/低
 fund_flow.py（按日线截止日对齐）        |      RISK_ON / NEUTRAL / HIGH_VOL / RISK_OFF
 divergence.py                           |      仓位上限 100% / 70% / 50% / 35%，评分 +3 / 0 / -3 / -6
@@ -263,7 +265,9 @@ quantitative-system/
 │   │   ├── __init__.py              # 数据包标识
 │   │   ├── models.py                # 证券信息、日线和资金流数据对象
 │   │   ├── errors.py                # 区分数据源不可用、数据刷新失败与质量异常
-│   │   ├── source.py                # 分析日线、未复权日线、资金流与证券列表读取入口
+│   │   ├── source.py                # 分析日线、未复权日线、资金流与证券列表读取入口；日线经 bar_cache 先读本地再联网
+│   │   ├── bar_cache.py             # SQLite 日线缓存：按“交易日 08:00 后期望有前一交易日”判断新鲜度，前复权整序列替换写入，源故障时退回过期缓存并标明
+│   │   ├── daily_refresh.py         # 每日日线刷新线程（默认 07:50，DAILY_BARS_REFRESH_TIME 可改）：到点幂等、失败重试、状态供健康面板
 │   │   ├── public_sources.py        # 公开行情限速/归档、四类榜单补足与校验、前复权备用源及同日同时段留档校验回退
 │   │   ├── fund_flow.py             # 可选资金流超时、带期限缓存与连续故障退避
 │   │   ├── industry.py              # 全市场行业板块分页、来源与日期、冲突检测、后台刷新及公开元数据缓存

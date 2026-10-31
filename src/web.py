@@ -34,6 +34,8 @@ from execution.service import ExecutionService
 from execution.gateway import ExecutionError
 from execution.contracts import contract_spec as futures_contract_spec
 from api.ops import build_data_health, build_ops_health
+from data import bar_cache
+from data.daily_refresh import start_daily_bars_refresher
 from execution.scheduler import start_execution_scheduler
 from data.industry import INDUSTRIES
 from analysis.scanner import parse_symbols, scan_top_stocks
@@ -68,6 +70,7 @@ def main(argv: list[str] | None = None) -> int:
     if server.execution_service.executor_role != "primary":
         print("执行层：另一进程持有执行锁，本实例为只读备用实例，不会发送委托。")
     server.execution_scheduler = start_execution_scheduler(server.execution_service)
+    server.daily_bars_refresher = start_daily_bars_refresher(bridge=server.desktop_bridge)
     host, port = server.server_address
     print(f"Web 服务已启动：http://{host}:{port}")
     try:
@@ -79,6 +82,8 @@ def main(argv: list[str] | None = None) -> int:
             server.daily_scan_scheduler.stop()
         if getattr(server, "execution_scheduler", None):
             server.execution_scheduler.stop()
+        if getattr(server, "daily_bars_refresher", None):
+            server.daily_bars_refresher.stop()
         if getattr(server, "execution_service", None):
             server.execution_service.release()
         server.research_workbench.close()
@@ -399,13 +404,16 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
                 self._send_json({"ok": False, "error": "机器学习算法不支持。"}, status=400)
                 return
 
-            bars = fetch_bars(symbol)
-            regime = load_market_regime()
+            refresh = bool(payload.get("refresh", False))
+            bars = fetch_bars(symbol, refresh=refresh)
+            bars_meta = bar_cache.last_meta()
+            regime = load_market_regime(force=refresh)
             advice = build_advice(symbol, bars, algorithm)
             chart_bars = bars[-90:]
             self._send_json(
                 {
                     "ok": True,
+                    "data": bars_meta,
                     "advice": advice_to_dict(advice),
                     "regime": regime_payload(regime),
                     "chart": _chart_payload(chart_bars),
@@ -862,7 +870,10 @@ def _ops_query(server, parts: list[str]):
     if parts == ["health"]:
         return build_ops_health(server)
     if parts == ["data-health"]:
-        return build_data_health()
+        return build_data_health(server)
+    if parts == ["bars-cache"]:
+        refresher = getattr(server, "daily_bars_refresher", None)
+        return {"cache": bar_cache.cache_status(), "refresher": refresher.status() if refresher else None}
     if parts == ["backups"]:
         from storage.backup import list_backups
         return {"backups": list_backups()}
@@ -898,6 +909,18 @@ def _ops_mutation(server, parts: list[str], payload: dict):
         if scheduler is None:
             raise LookupError("调度器未启动。")
         return {"completed": scheduler.run_due_tasks(), "scheduler": scheduler.status()}
+    if parts == ["bars-refresh"]:
+        refresher = getattr(server, "daily_bars_refresher", None)
+        if refresher is None:
+            raise LookupError("日线刷新线程未启动（DAILY_BARS_REFRESH=0）。")
+        if refresher.running:
+            return {"started": False, "refresher": refresher.status(), "note": "刷新正在进行中"}
+        symbols = payload.get("symbols") if isinstance(payload.get("symbols"), list) else None
+        import threading as _threading
+        _threading.Thread(target=refresher.refresh_now, kwargs={"trigger": "manual", "symbols": symbols},
+                          name="daily-bars-refresh-manual", daemon=True).start()
+        return {"started": True, "targets": len(symbols) if symbols is not None else len(refresher.symbols()),
+                "refresher": refresher.status()}
     return None
 
 

@@ -119,8 +119,29 @@ function setupNavigation() {
       startMarketScan(undefined, true);
       return;
     }
+    if (currentMarketMode === "single" && isValidSymbol(symbolInput.value.trim())) {
+      analysisRefreshRequested = true;
+      document.querySelector("#advisor-form").requestSubmit();
+      return;
+    }
     showToast("请输入股票代码并重新分析，以刷新最新公开行情。");
   });
+}
+
+// 单股分析的日线来源：本地缓存 / 实时抓取 / 源不可用退回过期缓存。点顶栏刷新会强制联网更新一次。
+let analysisRefreshRequested = false;
+
+function renderBarsSource(meta) {
+  analysisRefreshRequested = false;
+  const node = document.querySelector("#stock-data-source");
+  if (!node) return;
+  if (!meta) {
+    node.textContent = "";
+    return;
+  }
+  const labels = { cache: "本地日线缓存", live: "已实时更新", "stale-cache": "行情源不可用，使用过期缓存" };
+  node.textContent = `${labels[meta.source] || meta.source} · 截至 ${meta.as_of || "--"}`;
+  node.dataset.source = meta.source;
 }
 
 function setupDashboard() {
@@ -201,6 +222,7 @@ function setupMarketActions() {
         body: JSON.stringify({
           symbol,
           algorithm,
+          refresh: analysisRefreshRequested,
         }),
       });
       const payload = await response.json();
@@ -214,6 +236,7 @@ function setupMarketActions() {
       const sellAdvice = await loadSellAdvice(symbol, controller.signal);
       if (version !== singleAnalysisVersion) return;
       renderAdvice(payload);
+      renderBarsSource(payload.data);
       renderSellAdvice(sellAdvice);
       if (typeof renderInsight === "function") renderInsight(payload);
       setState("result");

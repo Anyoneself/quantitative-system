@@ -139,7 +139,10 @@ def load_market_regime(*, force: bool = False) -> MarketRegime | None:
             return _CACHE["regime"]
     regime, error = None, ""
     try:
-        bars = _exclude_incomplete_current_bar(_fetch_sina_stock_bars(BENCHMARK_SYMBOL, BENCHMARK_NAME, HISTORY_DAYS))
+        from data.bar_cache import get_bars
+        bars = get_bars(f"index:{BENCHMARK_SYMBOL}",
+                        lambda: _exclude_incomplete_current_bar(_fetch_sina_stock_bars(BENCHMARK_SYMBOL, BENCHMARK_NAME, HISTORY_DAYS)),
+                        adjustment_type="none", source="sina_index", refresh=force, instrument_type="INDEX")
         bars = validate_price_bars(bars, minimum_count=61)
         regime = analyze_market_regime(bars, fetched_at=time.strftime("%Y-%m-%d %H:%M:%S"))
     except DataRefreshError as exc:

@@ -26,6 +26,7 @@ def build_ops_health(server) -> dict:
     items.append(_check_backups())
     items.append(_check_capacity())
     items.append(_check_scheduler(getattr(server, "daily_scan_scheduler", None)))
+    items.append(_check_bars_refresh(getattr(server, "daily_bars_refresher", None)))
     items.append(_check_research(getattr(server, "research_workbench", None)))
     items.append(_check_observers())
     items.append(_check_regime())
@@ -260,36 +261,27 @@ def _dir_size(path: Path) -> int:
 
 
 # ---------- 数据健康（DATA-06） ----------
-def build_data_health() -> dict:
-    items = [_data_bars(), _data_scans(), _data_regime(), _data_raw(), _data_industries(), _data_paper()]
+def build_data_health(server=None) -> dict:
+    items = [_data_bars(getattr(server, "daily_bars_refresher", None)), _data_scans(), _data_regime(), _data_raw(),
+             _data_industries(), _data_paper()]
     overall = max((item["state"] for item in items), key=lambda state: STATE_ORDER.get(state, 1))
     return {"ok": True, "checked_at": datetime.now(timezone.utc).isoformat(), "overall": overall, "items": items}
 
 
-def _data_bars() -> dict:
+def _data_bars(refresher=None) -> dict:
     try:
-        connection = connect_database()
-        try:
-            row = connection.execute(
-                "SELECT COUNT(*) AS n, COUNT(DISTINCT symbol) AS symbols, MIN(trade_date) AS first, MAX(trade_date) AS last FROM daily_bars"
-            ).fetchone()
-            instruments = connection.execute("SELECT COUNT(*) AS n FROM instruments").fetchone()["n"]
-        finally:
-            connection.close()
+        from data.bar_cache import cache_status
+        status = cache_status()
     except sqlite3.Error as exc:
         return _item("daily_bars", "本地日线库", "critical", f"读取失败：{exc}")
-    if not row["n"]:
-        return _item("daily_bars", "本地日线库", "unknown", f"尚无日线；证券目录 {instruments} 条（分析默认直接读取公开行情）")
-    state = "ok"
-    try:
-        age = (datetime.now(timezone.utc).date() - datetime.strptime(row["last"], "%Y-%m-%d").date()).days
-        if age > 7:
-            state = "warning"
-    except (TypeError, ValueError):
-        age = None
-    return _item("daily_bars", "本地日线库", state,
-                 f"{row['symbols']} 只证券 {row['n']} 条日线，{row['first']} 至 {row['last']}" + (f"（距今 {age} 天）" if age is not None else ""),
-                 {"bars": row["n"], "symbols": row["symbols"], "first": row["first"], "last": row["last"], "instruments": instruments})
+    schedule = refresher.status()["schedule"] if refresher else "未启动"
+    if not status["bars"]:
+        return _item("daily_bars", "本地日线库", "attention" if False else "unknown",
+                     f"尚无缓存；首次分析或榜单会实时抓取并写入，之后每个交易日 {schedule} 刷新", status)
+    state = "ok" if status["fresh"] else "warning"
+    summary = (f"{status['symbols']} 只标的 {status['bars']} 条前复权日线，截至 {status['last_trade_date']}"
+               f"（期望 {status['expected_last_trading_day']}）；{'新鲜，分析直接读本地' if status['fresh'] else '已过期，使用时会实时补抓'}；每日 {schedule} 刷新")
+    return _item("daily_bars", "本地日线库", state, summary, status)
 
 
 def _data_scans() -> dict:
@@ -423,3 +415,20 @@ def build_live_readiness(server) -> dict:
     warnings = [item["key"] for item in items if not item["ok"] and not item["blocking"]]
     return {"ok": True, "ready": not blocking, "blocking": blocking, "warnings": warnings, "items": items,
             "checked_at": datetime.now(timezone.utc).isoformat()}
+
+
+def _check_bars_refresh(refresher) -> dict:
+    if refresher is None:
+        return _item("bars_refresh", "日线库刷新", "unknown", "未启动（DAILY_BARS_REFRESH=0 或非 Web 进程）")
+    status = refresher.status()
+    if not status["alive"]:
+        return _item("bars_refresh", "日线库刷新", "critical", "线程已退出", status)
+    if status["running"]:
+        return _item("bars_refresh", "日线库刷新", "ok", "正在刷新本地日线库", status)
+    if status["last_error"]:
+        return _item("bars_refresh", "日线库刷新", "warning", f"最近失败：{status['last_error'][:160]}", status)
+    summary = status.get("last_summary") or {}
+    if summary:
+        return _item("bars_refresh", "日线库刷新", "ok",
+                     f"{summary['finished_at']} 刷新 {summary['refreshed']}/{summary['targets']} 个标的（失败 {summary['failed_count']}）；每日 {status['schedule']}", status)
+    return _item("bars_refresh", "日线库刷新", "ok", f"运行中；每个交易日 {status['schedule']} 刷新最近使用过的标的、持仓与自选", status)
