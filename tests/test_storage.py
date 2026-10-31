@@ -38,7 +38,7 @@ class StorageTest(unittest.TestCase):
         finally:
             connection.close()
 
-        self.assertEqual([int(row["version"]) for row in versions], [1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual([int(row["version"]) for row in versions], [1, 2, 3, 4, 5, 6, 7, 8])
         self.assertTrue(
             {
                 "schema_migrations",

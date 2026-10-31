@@ -8,7 +8,10 @@
 from __future__ import annotations
 
 import contextlib
+import csv
+import io
 import json
+import uuid
 import sqlite3
 import threading
 import time
@@ -19,7 +22,7 @@ from zoneinfo import ZoneInfo
 
 from execution.gateway import ExecutionError, ExecutionGateway, SimulationGateway
 from execution.models import TERMINAL_STATUSES, Order, OrderRequest
-from execution.risk import DEFAULT_LIMITS, evaluate_order, validate_limits
+from execution.risk import DEFAULT_LIMITS, RiskCheck, _symbol_allowed, evaluate_order, validate_limits
 from storage import execution_repository as repo
 from storage.connection import connect_database
 
@@ -27,6 +30,9 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 LIMITS_KEY = "risk_limits"
 HALT_KEY = "halt"
 ALERTS_KEY = "alerts"
+HOLIDAYS_KEY = "holidays"
+RELEASE_KEY = "live_release"
+STRATEGY_STATUS_LABELS = {"DRAFT": "草稿", "ACTIVE": "启用", "PAUSED": "暂停", "ARCHIVED": "归档"}
 SEVERITY_RANK = {"info": 0, "warning": 1, "critical": 2}
 DEFAULT_ALERTS = {"enabled": False, "webhook_url": "", "min_severity": "warning"}
 OPEN_STATUSES = ("PENDING", "SUBMITTED", "PARTIAL")
@@ -182,7 +188,13 @@ class ExecutionService:
     def connect_live(self, payload: dict) -> dict:
         """显式切换到真实期货通道（CTP sidecar）。连接失败不切换、不回落到模拟；连接后立即对账核实。"""
         from execution.ctp_gateway import CtpGateway
-        base_url = str((payload or {}).get("base_url") or "http://127.0.0.1:8765")
+        payload = payload or {}
+        base_url = str(payload.get("base_url") or "http://127.0.0.1:8765")
+        if payload.get("confirm") is not True:
+            raise ExecutionError("CONFIRM_REQUIRED", "连接真实通道需要确认发布记录（confirm=true）。")
+        limits_record = self.limits()
+        if limits_record["defaults"]:
+            raise ExecutionError("LIMITS_UNSAVED", "实盘前必须先按自己的风险承受能力保存风控限额，默认值不能作为实盘限额。")
         gateway = CtpGateway(base_url=base_url)
         try:
             gateway.connect()  # 失败抛 ExecutionError，上层据此返回错误
@@ -191,14 +203,26 @@ class ExecutionService:
                                                 detail={"base_url": base_url, "code": exc.code}), required=False)
             raise
         self.use_gateway(gateway)
-        self._with_db(lambda c: self._event(c, "CONNECT", "critical", f"已切换到 CTP 真实通道（{base_url}），后续委托将发送到期货通道",
-                                            detail={"base_url": base_url}), required=False)
+        strategies = self._with_db(lambda c: repo.list_strategies(c, include_archived=False), required=False) or []
+        release = {
+            "base_url": base_url, "limits_revision": limits_record["revision"], "limits": limits_record["limits"],
+            "halted": self.halt_state()["halted"], "active_strategies": [s["id"] for s in strategies if s["status"] == "ACTIVE"],
+            "reason": str(payload.get("reason", ""))[:200], "at": self._clock(),
+        }
+
+        def record_release(connection):
+            repo.save_setting(connection, RELEASE_KEY, release, expected_revision=None)
+            self._event(connection, "LIVE_RELEASE", "critical",
+                        f"实盘发布确认：通道 {base_url}，限额 v{limits_record['revision']}，启用策略 {len(release['active_strategies'])} 个"
+                        + (f"，理由：{release['reason']}" if release["reason"] else ""), detail=release)
+
+        self._with_db(record_release, required=False)
         reconcile = None
         try:
             reconcile = self.reconcile(trigger="connect")
         except ExecutionError as exc:
             reconcile = {"ok": False, "error": str(exc)}
-        return {"status": self.status(), "reconcile": reconcile}
+        return {"status": self.status(), "reconcile": reconcile, "release": release}
 
     def use_simulation(self) -> dict:
         was_live = self._gateway is not self._simulation
@@ -308,10 +332,15 @@ class ExecutionService:
                                   account=account, positions=positions, reference_price=reference,
                                   contract_spec=self._contract_spec(request.symbol), status=status, halted=halted,
                                   recent_order_times=recent, now=now)
+            strategy = None
+            if request.strategy_id:
+                strategy = self._with_db(lambda c: repo.get_strategy(c, request.strategy_id), required=True)
+                risk.checks.extend(self._strategy_checks(request, strategy))
+                risk.allowed = all(check.passed for check in risk.checks)
             order = Order(order_id=request.client_order_id, symbol=request.symbol, direction=request.direction,
                           offset=request.offset, volume=request.volume, price=request.price, status="PENDING",
                           client_order_id=request.client_order_id, note=request.note, gateway=gateway.name,
-                          created_at=now, updated_at=now)
+                          created_at=now, updated_at=now, strategy_id=request.strategy_id)
             summary = f"{request.direction} {request.offset} {request.symbol} {request.volume} 手"
             risk_dict = risk.to_dict()
             if not risk.allowed:
@@ -326,8 +355,35 @@ class ExecutionService:
                 self._with_db(record_block, required=True)
                 return {"order": order.to_dict(), "risk": risk_dict, "status": status}
 
-            # 发送前持久化意图（ORD-03）；档案不可写则不发送。
-            self._with_db(lambda c: repo.upsert_order(c, order.to_dict(), risk_result=risk_dict), required=True)
+            # 发送前持久化意图（ORD-03）；策略预算在同一个 BEGIN IMMEDIATE 事务里检查并预占（RISK-02），
+            # SQLite 单写者保证并发策略不会重复使用同一预算；档案不可写则不发送。
+            def reserve(connection):
+                connection.execute("BEGIN IMMEDIATE")
+                if strategy is not None and request.offset == "OPEN":
+                    usage = self._strategy_usage(connection, strategy)
+                    spec = self._contract_spec(request.symbol)
+                    estimate = (reference or 0.0) * request.volume * float(spec.get("multiplier", 1.0)) * float(spec.get("margin_rate", 0.10))
+                    committed = usage["margin_used"] + usage["margin_reserved"]
+                    ok = committed + estimate <= strategy["budget_margin"]
+                    risk.checks.append(RiskCheck("STRATEGY_BUDGET", "策略预算", ok,
+                                                 f"已占用 {committed:,.0f} + 本笔约 {estimate:,.0f} / 预算 {strategy['budget_margin']:,.0f}"))
+                    same_side = abs(usage["positions"].get(request.symbol, {}).get("long" if request.direction == "LONG" else "short", 0))
+                    within = same_side + request.volume <= strategy["max_position_volume"]
+                    risk.checks.append(RiskCheck("STRATEGY_POSITION", "策略单合约持仓", within,
+                                                 f"开仓后 {same_side + request.volume} 手 / 策略上限 {strategy['max_position_volume']} 手"))
+                    risk.allowed = all(check.passed for check in risk.checks)
+                    if not risk.allowed:
+                        order.status = "REJECTED"
+                        order.reject_reason = risk.reason()
+                repo.upsert_order(connection, order.to_dict(), risk_result=risk.to_dict())
+                if order.status == "REJECTED":
+                    self._event(connection, "RISK_BLOCK", "warning", f"风控拒绝 {summary}：{order.reject_reason}",
+                                order_id=order.order_id, detail=risk.to_dict())
+
+            self._with_db(reserve, required=True)
+            risk_dict = risk.to_dict()
+            if order.status == "REJECTED":
+                return {"order": order.to_dict(), "risk": risk_dict, "status": status}
             try:
                 placed = gateway.place_order(request)
             except ExecutionError as exc:
@@ -351,6 +407,7 @@ class ExecutionService:
             placed.client_order_id = request.client_order_id
             placed.note = request.note
             placed.created_at = now
+            placed.strategy_id = request.strategy_id
 
             def record_result(connection):
                 if placed.order_id != order.order_id:
@@ -392,6 +449,156 @@ class ExecutionService:
             self._with_db(record, required=False)
             return {"order": order.to_dict()}
 
+    # ---------- 策略登记与预算（STR-01/02、PORT-01/05） ----------
+    def strategies(self) -> dict:
+        def load(connection):
+            items = []
+            for record in repo.list_strategies(connection):
+                record["usage"] = self._strategy_usage(connection, record)
+                items.append(record)
+            return items
+
+        return {"strategies": self._with_db(load, required=True)}
+
+    def strategy_detail(self, strategy_id: str) -> dict:
+        def load(connection):
+            record = repo.get_strategy(connection, strategy_id)
+            if record is None:
+                raise ExecutionError("STRATEGY_NOT_FOUND", "策略不存在。")
+            record["usage"] = self._strategy_usage(connection, record)
+            return {"strategy": record, "versions": repo.list_strategy_versions(connection, strategy_id),
+                    "orders": repo.list_orders(connection, limit=100, strategy_id=strategy_id)}
+
+        return self._with_db(load, required=True)
+
+    def save_strategy(self, payload: dict, *, strategy_id: str | None = None) -> dict:
+        fields = _validate_strategy(payload, partial=strategy_id is not None)
+        now = self._clock()
+
+        def save(connection):
+            if strategy_id is None:
+                record = dict(fields)
+                record.setdefault("owner", "")
+                record.setdefault("description", "")
+                record.setdefault("symbols", [])
+                record["id"] = uuid.uuid4().hex[:12]
+                record["status"] = "DRAFT"
+                record["created_at"] = now
+                try:
+                    saved = repo.insert_strategy(connection, record)
+                except sqlite3.IntegrityError as exc:
+                    raise ExecutionError("STRATEGY_CONFLICT", "已有同名策略。") from exc
+                self._event(connection, "STRATEGY_SAVED", "info", f"登记策略「{saved['name']}」（草稿 v1）", detail=fields)
+            else:
+                try:
+                    saved = repo.update_strategy(connection, strategy_id, fields, now)
+                except LookupError as exc:
+                    raise ExecutionError("STRATEGY_NOT_FOUND", str(exc)) from exc
+                except sqlite3.IntegrityError as exc:
+                    raise ExecutionError("STRATEGY_CONFLICT", "已有同名策略。") from exc
+                self._event(connection, "STRATEGY_SAVED", "info", f"策略「{saved['name']}」更新为 v{saved['version']}",
+                            detail=fields)
+            saved["usage"] = self._strategy_usage(connection, saved)
+            return saved
+
+        return {"strategy": self._with_db(save, required=True)}
+
+    def set_strategy_status(self, strategy_id: str, payload: dict) -> dict:
+        status = str((payload or {}).get("status", "")).upper()
+        if status not in STRATEGY_STATUS_LABELS:
+            raise ExecutionError("BAD_REQUEST", "状态只能是 DRAFT / ACTIVE / PAUSED / ARCHIVED。")
+        now = self._clock()
+
+        def save(connection):
+            current = repo.get_strategy(connection, strategy_id)
+            if current is None:
+                raise ExecutionError("STRATEGY_NOT_FOUND", "策略不存在。")
+            if status == "ACTIVE" and current["budget_margin"] <= 0:
+                raise ExecutionError("BAD_REQUEST", "启用策略前需要设置大于 0 的保证金预算。")
+            record = repo.set_strategy_status(connection, strategy_id, status, now)
+            self._event(connection, "STRATEGY_STATUS", "warning" if status == "ACTIVE" else "info",
+                        f"策略「{record['name']}」v{record['version']} 状态：{STRATEGY_STATUS_LABELS[current['status']]} → {STRATEGY_STATUS_LABELS[status]}")
+            record["usage"] = self._strategy_usage(connection, record)
+            return record
+
+        return {"strategy": self._with_db(save, required=True)}
+
+    def _strategy_usage(self, connection, strategy: dict) -> dict:
+        """策略当前占用：按归属成交推导的净持仓保证金估算 + 未完成开仓委托的预占估算。"""
+        exposure = repo.strategy_exposure(connection, strategy["id"])
+        margin = 0.0
+        held = 0
+        for symbol, item in exposure["positions"].items():
+            spec = self._contract_spec(symbol)
+            price = self._marks.get(symbol) or item["last_price"]
+            lots = abs(item["long"]) + abs(item["short"])
+            held += lots
+            margin += lots * price * float(spec.get("multiplier", 1.0)) * float(spec.get("margin_rate", 0.10))
+        reserved = 0.0
+        for pending in exposure["pending_opens"]:
+            spec = self._contract_spec(pending["symbol"])
+            price = pending["price"] or self._marks.get(pending["symbol"]) or 0.0
+            reserved += pending["remaining"] * price * float(spec.get("multiplier", 1.0)) * float(spec.get("margin_rate", 0.10))
+        return {"margin_used": margin, "margin_reserved": reserved, "held_lots": held,
+                "positions": exposure["positions"], "pending_opens": len(exposure["pending_opens"]),
+                "budget_margin": strategy["budget_margin"],
+                "budget_left": strategy["budget_margin"] - margin - reserved}
+
+    def _strategy_checks(self, request: OrderRequest, strategy: dict | None) -> list[RiskCheck]:
+        checks: list[RiskCheck] = []
+        if not request.strategy_id:
+            return checks
+        if strategy is None:
+            checks.append(RiskCheck("STRATEGY", "策略状态", False, f"策略 {request.strategy_id} 不存在"))
+            return checks
+        active = strategy["status"] == "ACTIVE"
+        checks.append(RiskCheck("STRATEGY", "策略状态", active,
+                                f"「{strategy['name']}」v{strategy['version']} {STRATEGY_STATUS_LABELS.get(strategy['status'], strategy['status'])}"
+                                + ("" if active else "，只有启用状态的策略可以下单")))
+        scope_ok = not strategy["symbols"] or _symbol_allowed(request.symbol, strategy["symbols"])
+        checks.append(RiskCheck("STRATEGY_SCOPE", "策略交易范围", scope_ok,
+                                "策略未限制合约" if not strategy["symbols"]
+                                else (f"{request.symbol} 在范围内" if scope_ok else f"{request.symbol} 不在策略范围 {', '.join(strategy['symbols'])} 内")))
+        return checks
+
+    def holidays(self) -> dict:
+        record = self._with_db(lambda c: repo.get_setting(c, HOLIDAYS_KEY), required=False)
+        return {"holidays": sorted(record["value"].get("dates", [])) if record else [],
+                "revision": record["revision"] if record else 0}
+
+    def save_holidays(self, payload: dict) -> dict:
+        dates = (payload or {}).get("dates")
+        if not isinstance(dates, list) or len(dates) > 400:
+            raise ExecutionError("BAD_REQUEST", "dates 必须是不超过 400 项的日期列表。")
+        cleaned = []
+        for item in dates:
+            if not isinstance(item, str):
+                raise ExecutionError("BAD_REQUEST", "日期必须是字符串。")
+            try:
+                datetime.strptime(item.strip(), "%Y-%m-%d")
+            except ValueError as exc:
+                raise ExecutionError("BAD_REQUEST", f"日期格式应为 YYYY-MM-DD：{item}") from exc
+            if item.strip() not in cleaned:
+                cleaned.append(item.strip())
+        record = self._with_db(lambda c: repo.save_setting(c, HOLIDAYS_KEY, {"dates": sorted(cleaned)}, expected_revision=None),
+                               required=True)
+        self._with_db(lambda c: self._event(c, "HOLIDAYS_SAVED", "info", f"节假日日历已更新，共 {len(cleaned)} 天"), required=False)
+        return {"holidays": record["value"]["dates"], "revision": record["revision"]}
+
+    def is_holiday(self, date_text: str) -> bool:
+        return date_text in set(self.holidays()["holidays"])
+
+    def events_csv(self, query: dict) -> str:
+        events = self.events({**query, "limit": _query_str(query, "limit") or "500"})["events"]
+        buffer = io.StringIO()
+        writer = csv.writer(buffer)
+        writer.writerow(["at", "severity", "kind", "gateway", "order_id", "message", "acknowledged_at"])
+        for event in events:
+            writer.writerow([datetime.fromtimestamp(event["at"], SHANGHAI).isoformat(), event["severity"], event["kind"],
+                             event["gateway"], event.get("order_id") or "", event["message"],
+                             datetime.fromtimestamp(event["acknowledged_at"], SHANGHAI).isoformat() if event.get("acknowledged_at") else ""])
+        return buffer.getvalue()
+
     # ---------- 调仓计划（PORT-02 / UI-03） ----------
     def plan_rebalance(self, payload: dict) -> dict:
         """目标持仓 → 调仓步骤：先平后开，按当前持仓算差额，每步做一次只读风控预检（不预占、不发送）。
@@ -403,9 +610,15 @@ class ExecutionService:
         targets = payload["targets"]
         if not 1 <= len(targets) <= 50:
             raise ExecutionError("BAD_REQUEST", "目标持仓需要 1 到 50 个合约。")
+        strategy_id = str(payload.get("strategy_id") or "")
         with self._lock:
             self._ensure_recovered()
             gateway = self._gateway
+            strategy = self._with_db(lambda c: repo.get_strategy(c, strategy_id), required=True) if strategy_id else None
+            budget_left = None
+            if strategy is not None:
+                usage = self._with_db(lambda c: self._strategy_usage(c, strategy), required=True)
+                budget_left = usage["budget_left"]
             status = self.status()
             account = self._safe(gateway.account)
             positions = {item.symbol: item for item in (self._safe(gateway.positions) or [])}
@@ -447,15 +660,28 @@ class ExecutionService:
                 if target_short > cur_short:
                     legs.append(("SHORT", "OPEN", target_short - cur_short))
                 for direction, offset, volume in legs:
-                    request = OrderRequest(symbol=symbol, direction=direction, offset=offset, volume=volume, price=price)
+                    request = OrderRequest(symbol=symbol, direction=direction, offset=offset, volume=volume, price=price,
+                                           strategy_id=strategy_id)
                     reference = price if price is not None else self._marks.get(symbol)
                     risk = evaluate_order(request, limits=limits_record["limits"], limits_revision=limits_record["revision"],
                                           account=account, positions=list(positions.values()), reference_price=reference,
                                           contract_spec=self._contract_spec(symbol), status=status, halted=halted,
                                           recent_order_times=recent, now=now)
+                    if strategy_id:
+                        risk.checks.extend(self._strategy_checks(request, strategy))
+                        if strategy is not None and offset == "OPEN" and budget_left is not None:
+                            spec = self._contract_spec(symbol)
+                            estimate = (reference or 0.0) * volume * float(spec.get("multiplier", 1.0)) * float(spec.get("margin_rate", 0.10))
+                            ok = estimate <= budget_left
+                            risk.checks.append(RiskCheck("STRATEGY_BUDGET", "策略预算", ok,
+                                                         f"本笔约 {estimate:,.0f} / 计划内剩余预算 {budget_left:,.0f}（按步骤累计）"))
+                            if ok:
+                                budget_left -= estimate
+                        risk.allowed = all(check.passed for check in risk.checks)
                     steps.append({"symbol": symbol, "direction": direction, "offset": offset, "volume": volume,
                                   "price": price, "current_long": cur_long, "current_short": cur_short,
-                                  "target_long": target_long, "target_short": target_short, "risk": risk.to_dict()})
+                                  "target_long": target_long, "target_short": target_short, "risk": risk.to_dict(),
+                                  "strategy_id": strategy_id})
             # 先平后开：降低风险的步骤排在前面
             steps.sort(key=lambda step: 0 if step["offset"] == "CLOSE" else 1)
             for index, step in enumerate(steps, start=1):
@@ -511,6 +737,13 @@ class ExecutionService:
             today_start, _ = _date_bounds(datetime.fromtimestamp(self._clock(), SHANGHAI).strftime("%Y-%m-%d"))
             archived = self._with_db(lambda c: repo.list_orders(c, limit=200, since=today_start), required=False) or []
             known = {item["order_id"] for item in synced["orders"]}
+            # 真实通道的委托对象不带策略归属，用档案补齐归属与备注。
+            by_id = {item["order_id"]: item for item in archived}
+            for item in synced["orders"]:
+                record = by_id.get(item["order_id"])
+                if record:
+                    item["strategy_id"] = item.get("strategy_id") or record.get("strategy_id") or ""
+                    item["note"] = item.get("note") or record.get("note") or ""
             merged = synced["orders"] + [
                 {key: item[key] for key in item if key != "risk_result"} | {"risk_blocked": bool(item.get("risk_result") and not item["risk_result"].get("allowed"))}
                 for item in archived if item["order_id"] not in known and item["gateway"] == gateway.name]
@@ -670,8 +903,9 @@ class ExecutionService:
         status = _query_str(query, "status")
         symbol = _query_str(query, "symbol")
         since, until = _date_bounds(_query_str(query, "date"))
+        strategy_id = _query_str(query, "strategy_id")
         items = self._with_db(lambda c: repo.list_orders(c, limit=limit, status=status or None, symbol=symbol or None,
-                                                         since=since, until=until), required=True)
+                                                         since=since, until=until, strategy_id=strategy_id or None), required=True)
         return {"orders": items}
 
     def order_detail(self, order_id: str) -> dict:
@@ -798,6 +1032,47 @@ class ExecutionService:
         return {"report": report}
 
 
+def _validate_strategy(payload: dict, *, partial: bool) -> dict:
+    if not isinstance(payload, dict):
+        raise ExecutionError("BAD_REQUEST", "策略必须是对象。")
+    known = {"name", "owner", "description", "symbols", "budget_margin", "max_position_volume"}
+    unknown = set(payload) - known
+    if unknown:
+        raise ExecutionError("BAD_REQUEST", f"未知的策略字段：{', '.join(sorted(unknown))}。")
+    fields: dict = {}
+    if "name" in payload or not partial:
+        name = str(payload.get("name", "")).strip()
+        if not 1 <= len(name) <= 60:
+            raise ExecutionError("BAD_REQUEST", "策略名称需要 1 到 60 字符。")
+        fields["name"] = name
+    if "owner" in payload:
+        owner = str(payload["owner"]).strip()
+        if len(owner) > 60:
+            raise ExecutionError("BAD_REQUEST", "负责人不超过 60 字符。")
+        fields["owner"] = owner
+    if "description" in payload:
+        description = str(payload["description"]).strip()
+        if len(description) > 500:
+            raise ExecutionError("BAD_REQUEST", "说明不超过 500 字符。")
+        fields["description"] = description
+    if "symbols" in payload:
+        symbols = payload["symbols"]
+        if not isinstance(symbols, list) or len(symbols) > 50 or not all(isinstance(s, str) and 1 <= len(s.strip()) <= 32 for s in symbols):
+            raise ExecutionError("BAD_REQUEST", "交易范围必须是不超过 50 项的合约或品种前缀列表。")
+        fields["symbols"] = list(dict.fromkeys(s.strip() for s in symbols))
+    if "budget_margin" in payload or not partial:
+        budget = payload.get("budget_margin", 0)
+        if isinstance(budget, bool) or not isinstance(budget, (int, float)) or not 0 <= budget <= 1e12:
+            raise ExecutionError("BAD_REQUEST", "保证金预算必须是不小于 0 的数。")
+        fields["budget_margin"] = float(budget)
+    if "max_position_volume" in payload or not partial:
+        volume = payload.get("max_position_volume", 1)
+        if isinstance(volume, bool) or not isinstance(volume, (int, float)) or int(volume) != volume or not 1 <= volume <= 100000:
+            raise ExecutionError("BAD_REQUEST", "策略单合约持仓上限必须是 1 到 100000 的整数。")
+        fields["max_position_volume"] = int(volume)
+    return fields
+
+
 def _target_volume(value) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or int(value) != value or not 0 <= value <= 100000:
         raise ExecutionError("BAD_REQUEST", "目标手数必须是 0 到 100000 的整数。")
@@ -868,7 +1143,7 @@ def _report_markdown(report: dict) -> str:
 def _parse_request(payload: dict) -> OrderRequest:
     if not isinstance(payload, dict):
         raise ExecutionError("BAD_REQUEST", "委托请求必须是对象。")
-    allowed = {"symbol", "direction", "offset", "volume", "price", "client_order_id", "note"}
+    allowed = {"symbol", "direction", "offset", "volume", "price", "client_order_id", "note", "strategy_id"}
     extra = set(payload) - allowed
     if extra:
         raise ExecutionError("BAD_REQUEST", f"委托请求包含未知字段：{', '.join(sorted(extra))}。")
@@ -887,6 +1162,11 @@ def _parse_request(payload: dict) -> OrderRequest:
         )
         if client_order_id not in (None, ""):
             kwargs["client_order_id"] = client_order_id
+        strategy_id = payload.get("strategy_id")
+        if strategy_id not in (None, ""):
+            if not isinstance(strategy_id, str) or len(strategy_id) > 64:
+                raise ExecutionError("BAD_REQUEST", "strategy_id 非法。")
+            kwargs["strategy_id"] = strategy_id
         request = OrderRequest(**kwargs)
     except (KeyError, TypeError, ValueError) as exc:
         raise ExecutionError("BAD_REQUEST", f"委托字段非法：{exc}") from exc

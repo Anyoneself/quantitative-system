@@ -496,6 +496,10 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
                     else:
                         raise
                 result = _execution_mutation(service, parts, payload)
+            elif parts == ["events"] and (query or {}).get("format", [""])[0] == "csv":
+                self._send_text(service.events_csv(query or {}), "text/csv; charset=utf-8",
+                                filename="execution-events.csv")
+                return
             else:
                 result = _execution_query(service, parts, query or {})
             if result is None:
@@ -503,11 +507,24 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
                 return
             self._send_json({"ok": True, **result})
         except ExecutionError as exc:
-            status = {"CONFIG_CONFLICT": 409, "ORDER_NOT_FOUND": 404, "EVENT_NOT_FOUND": 404,
-                      "STORAGE_UNAVAILABLE": 503}.get(exc.code, 422)
+            status = {"CONFIG_CONFLICT": 409, "STRATEGY_CONFLICT": 409, "ORDER_NOT_FOUND": 404, "EVENT_NOT_FOUND": 404,
+                      "STRATEGY_NOT_FOUND": 404, "STORAGE_UNAVAILABLE": 503}.get(exc.code, 422)
             self._send_json({"ok": False, "error": str(exc), "code": exc.code}, status=status)
         except json.JSONDecodeError:
             self._send_json({"ok": False, "error": "请求不是有效 JSON。"}, status=400)
+
+    def _send_text(self, body: str, content_type: str, *, filename: str | None = None) -> None:
+        data = body.encode("utf-8")
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            if filename:
+                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            return
 
     def _handle_ops(self, path: str, *, mutation: bool) -> None:
         try:
@@ -779,6 +796,12 @@ def _execution_query(service, parts: list[str], query: dict):
     if parts == ["alerts", "summary"]:
         summary = service.ops_summary()
         return {"counts": summary["counts"], "status": summary["status"]}
+    if parts == ["strategies"]:
+        return service.strategies()
+    if len(parts) == 2 and parts[0] == "strategies":
+        return service.strategy_detail(parts[1])
+    if parts == ["holidays"]:
+        return service.holidays()
     return None
 
 
@@ -845,6 +868,14 @@ def _execution_mutation(service, parts: list[str], payload: dict):
         return service.plan_rebalance(payload)
     if parts == ["alerts"]:
         return service.save_alerts(payload)
+    if parts == ["strategies"]:
+        return service.save_strategy(payload)
+    if len(parts) == 2 and parts[0] == "strategies":
+        return service.save_strategy(payload, strategy_id=parts[1])
+    if len(parts) == 3 and parts[0] == "strategies" and parts[2] == "status":
+        return service.set_strategy_status(parts[1], payload)
+    if parts == ["holidays"]:
+        return service.save_holidays(payload)
     if len(parts) == 3 and parts[0] == "events" and parts[2] == "ack":
         return service.acknowledge_event(parts[1])
     return None

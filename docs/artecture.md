@@ -110,11 +110,14 @@ execution/service.py.place_order
   |     暂停新增（平仓放行）· 通道已连接 · 白名单 · 单笔手数 · 单合约持仓 / 可平手数
   |     保证金（估算 ≤ 可用且占用后 ≤ 上限）· 当日亏损停机线 · 委托频率 · 真实通道只限价
   |-- 未通过 → execution_orders(REJECTED, risk_result) + execution_events(RISK_BLOCK) ，不发送
-  |-- 通过   → 先写 execution_orders(PENDING)（档案不可写则拒绝发送），再 gateway.place_order
+  |-- 策略归属 → 策略必须「启用」且合约在策略范围内；开仓在 BEGIN IMMEDIATE 事务内核对策略预算与策略单合约上限
+  |            （已占用保证金 + 未完成开仓预占 + 本笔估算 ≤ 预算，RISK-02 原子预占）
+  |-- 通过   → 同一事务写 execution_orders(PENDING)（档案不可写则拒绝发送），再 gateway.place_order
   |            通道无回应 → 状态 UNKNOWN + 严重事件，不自动重发；通道拒绝 → REJECTED + 警告事件
   |            成功 → 以通道编号重写档案、写入成交（fill_key 去重，ORD-04）、ORDER_SUBMITTED 事件
   v
-storage/execution_repository.py --> SQLite 迁移 7：execution_orders / execution_fills / execution_events / execution_settings
+storage/execution_repository.py --> SQLite 迁移 7/8：execution_orders(含 strategy_id) / execution_fills / execution_events / execution_settings /
+                                   execution_strategies / execution_strategy_versions
 
 GET /api/execution/snapshot   通道实时账户、持仓、委托、成交 + 当日档案中被拒绝/未知的委托 + 风控摘要
 GET /api/execution/orders[/id] 档案查询（日期 / 状态 / 合约）与单笔追溯（风控结果、成交、事件）
@@ -124,7 +127,11 @@ GET /api/execution/events, POST /api/execution/events/<id>/ack   事件列表与
 GET /api/execution/report?date=  日报：委托 / 成交 / 风控拒绝 / 结果未知 / 名义金额 / 实现盈亏 + Markdown
 POST /api/execution/reconcile 对账核实（连接 CTP 后自动执行一次）：按通道状态核实档案中未完成 / 结果未知的委托，
                               登记本系统未记录的外部委托，比较档案成交推导持仓与通道持仓；仍有未核实委托则自动暂停新增
-POST /api/execution/plan      目标持仓 → 调仓步骤（先平后开，按当前持仓算差额，每步只读风控预检；提交时逐笔重新检查）
+POST /api/execution/plan      目标持仓 → 调仓步骤（先平后开，按当前持仓算差额，每步只读风控预检，可带 strategy_id 累计预算预检）
+GET/POST /api/execution/strategies[/<id>[/status]]  策略登记（名称 / 负责人 / 范围 / 保证金预算 / 单合约上限）、每次修改生成新版本、
+                              草稿→启用→暂停→归档状态流转；委托以 strategy_id 归属，为空即手工委托（PORT-05）
+GET/POST /api/execution/holidays  交易所节假日日历，调度器据此跳过
+GET /api/execution/events?format=csv  事件档案 CSV 导出
 GET/POST /api/execution/alerts 告警推送设置（webhook、最低等级）；GET /alerts/summary 未确认事件计数（导航角标）
 GET /api/ops/health           api/ops.py：数据库、执行层、CTP sidecar、对账核实、交易时段调度、告警推送、数据库备份、存储容量、
                               榜单调度、研究进程、后台观察、市场环境、只读桥
@@ -140,7 +147,8 @@ GET /api/ops/scheduler · POST /api/ops/scheduler/run   execution/scheduler.py�
 重启恢复（OPS-04）：模拟执行器首次使用时按档案重放成交重建持仓与实现盈亏、恢复未完成挂单（需重新设置标记价才撮合）；
 真实通道的状态以柜台为准，不从档案重建，只做对账。对账不自动抹平差异：外部委托只登记并告警，持仓差异只展示。
 
-限额默认值只用于首次展示并在页面标明“未保存”，不代表适合用户；暂停新增只阻断开仓，平仓与撤单仍允许；
+连接 CTP 真实通道（SEC-04）要求 confirm=true 且风控限额已由用户保存（默认值不能上实盘），连接时写入发布记录
+（通道、限额版本、启用策略、理由）并产生严重事件。限额默认值只用于首次展示并在页面标明“未保存”，不代表适合用户；暂停新增只阻断开仓，平仓与撤单仍允许；
 事件确认只表示有人处理，不改变委托状态。`/api/execution/*` 与研究接口一样只接受同源本机访问。
 前端：`futures.js` 的风控面板 / 委托追溯 / 档案 / 日报，`ops.js` 的总览「运行与风险」视图（健康卡片 + 事件中心）。
 
@@ -290,7 +298,7 @@ quantitative-system/
 │   │   ├── market_repository.py      # 证券主数据和标准化日线的校验、读取与保存
 │   │   ├── portfolio_repository.py   # 组合、交易流水、持仓和净值的数据库读写
 │   │   ├── research_repository.py    # 研究数据目录、不可覆盖策略版本、任务状态及后台观察配置
-│   │   ├── execution_repository.py   # 期货执行档案：委托 upsert/改键、成交去重写入、事件与确认、风控设置的乐观版本保存
+│   │   ├── execution_repository.py   # 期货执行档案：委托 upsert/改键、成交去重写入、事件与确认、风控设置的乐观版本保存、策略登记/版本/占用推导
 │   │   └── backup.py                 # SQLite 在线备份、完整性检查、哈希清单、只读恢复演练与按数量保留
 │   ├── api/                        # Web 请求校验与业务响应组装
 │   │   ├── __init__.py              # 接口包标识
@@ -312,8 +320,8 @@ quantitative-system/
 │       ├── experiments.js          # 独立组合实验、报告与共享图表、来源版本及前向入口
 │       ├── client.js               # 设置页连接与权限、可见页自动同步、风险/建议轮询及过期阻断
 │       ├── trade.js                # 买卖表单、草稿核对与失效、逐字段复制、交易页探测与“填入同花顺、人工确认”，不提交交易
-│       ├── futures.js              # 期货交易子视图：通道切换、风控面板（限额、暂停/恢复、对账核实）、下单撤单与逐项风控结果、调仓计划（目标持仓→先平后开→逐笔提交）、标记价、快照轮询、委托追溯、档案查询、执行日报下载
-│       ├── ops.js                  # 总览「运行与风险」视图：运行健康与数据健康卡片、备份列表与恢复演练、告警推送设置、事件中心（等级筛选、人工确认、15 秒轮询）
+│       ├── futures.js              # 期货交易子视图：通道切换与实盘发布确认、风控面板（限额、暂停/恢复、对账核实）、策略与预算登记/版本/状态、下单撤单与逐项风控结果（含策略归属）、调仓计划、标记价、快照轮询与过期标识、委托追溯、档案查询、执行日报下载
+│       ├── ops.js                  # 总览「运行与风险」视图：运行健康与数据健康卡片、备份列表与恢复演练、交易日历、告警推送设置、事件中心（等级筛选、人工确认、CSV 导出、15 秒轮询）
 │       ├── automation.js           # 实盘配置表单、接入检查与未保存输入保护，启动按钮不可用
 │       ├── paper.js                # 前向模拟创建、推进、暂停恢复、证据报告及来源实验
 │       └── workbench.js            # 数据导入采集、数字参数配置、版本保存、异步任务、实验比较及后台观察控制
@@ -357,7 +365,7 @@ data/
 │   └── .observers.lock             # 后台观察配置的协调进程锁；每会话仍由 .watch.lock 保护
 ├── backups/                     # SQLite 在线备份副本及 .json 清单（哈希、完整性、演练结果），默认保留 30 份
 ├── app/
-│   ├── quantitative_system.db      # 行情与账本、research_* 元数据，以及期货执行档案 execution_orders/fills/events/settings
+│   ├── quantitative_system.db      # 行情与账本、research_* 元数据，以及期货执行档案 execution_orders/fills/events/settings/strategies
 │   ├── live_automation.json         # 用户保存的实盘规则草案及版本；不含凭据、运行状态或交易授权
 │   ├── execution_reports/<date>.md  # 调度器收盘后归档的期货执行日报（含 .json 原始统计）
 │   └── .live-plan.lock              # 实盘规则草案写入互斥锁

@@ -49,9 +49,17 @@ class ExecutionScheduler(threading.Thread):
     def _now(self) -> datetime:
         return datetime.now(SHANGHAI)
 
+    def _is_trading_day(self, day: datetime) -> bool:
+        if day.weekday() >= 5:
+            return False
+        try:
+            return not self._service.is_holiday(day.strftime("%Y-%m-%d"))
+        except Exception:  # noqa: BLE001 - 日历读取失败时按工作日处理
+            return True
+
     def is_due(self, key: str) -> bool:
         now = self._now()
-        if now.weekday() >= 5:
+        if not self._is_trading_day(now):
             return False
         hour, minute = next(when for k, _, when in TASKS if k == key)
         if (now.hour, now.minute) < (hour, minute):
@@ -70,7 +78,7 @@ class ExecutionScheduler(threading.Thread):
         candidates = []
         for _, _, (hour, minute) in TASKS:
             target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-            while target <= now or target.weekday() >= 5:
+            while target <= now or not self._is_trading_day(target):
                 target += timedelta(days=1)
             candidates.append((target - now).total_seconds())
         return min(candidates)

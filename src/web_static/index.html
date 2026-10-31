@@ -8,7 +8,7 @@
       content="QuantLab 提供账户总览、股票买入候选和持仓卖出建议。"
     />
     <title>QuantLab · 量化投资工作台</title>
-    <link rel="stylesheet" href="/styles.css?v=20261031-ops2" />
+    <link rel="stylesheet" href="/styles.css?v=20261031-ops3" />
   </head>
   <body>
     <div class="app-shell">
@@ -207,6 +207,14 @@
                   <tbody id="ops-backups"></tbody>
                 </table></div>
               </section>
+              <section class="ops-calendar" aria-label="交易日历">
+                <div class="ops-events-head">
+                  <div><h2>交易日历</h2><p class="client-boundary">调度器默认按周一至周五运行；在此登记交易所节假日（每行一个 YYYY-MM-DD），当天的盘前对账、日报归档与备份都会跳过。</p></div>
+                  <button id="ops-holidays-save" class="secondary-button" type="button">保存节假日</button>
+                </div>
+                <textarea id="ops-holidays" class="futures-plan-targets" rows="3" placeholder="2026-10-01&#10;2026-10-02"></textarea>
+                <p id="ops-holidays-status" class="client-boundary"></p>
+              </section>
               <section class="ops-alerts" aria-label="告警推送">
                 <div class="ops-events-head">
                   <div><h2>告警推送</h2><p class="client-boundary">把达到等级的事件以 JSON POST 到你的 webhook（如企业微信/飞书机器人代理）；5 分钟内同类同文告警去重。未启用时事件只在页面内展示。</p></div>
@@ -224,6 +232,7 @@
                   <div class="trade-fill-actions">
                     <select id="ops-severity" aria-label="严重程度"><option value="">全部等级</option><option value="critical">严重</option><option value="warning">警告</option><option value="info">信息</option></select>
                     <label class="client-auto"><input id="ops-unacked" type="checkbox" checked /> 只看未确认</label>
+                    <a id="ops-export" class="text-button" href="/api/execution/events?format=csv&amp;limit=500" download="execution-events.csv">导出 CSV</a>
                   </div>
                 </div>
                 <div class="table-scroll"><table class="data-table ops-events-table">
@@ -922,6 +931,7 @@
                       <label><span>限价（留空为市价）</span><input id="futures-price" type="number" min="0.01" max="1000000" step="0.01" inputmode="decimal" /></label>
                       <label><span>备注</span><input id="futures-note" maxlength="64" /></label>
                     </div>
+                    <label><span>归属策略</span><select id="futures-strategy"><option value="">手工委托（不归属策略）</option></select></label>
                     <p id="futures-order-hint" class="client-boundary">--</p>
                     <button id="futures-submit" class="primary-button" type="submit">提交模拟委托</button>
                   </form>
@@ -945,7 +955,7 @@
               <section class="trade-holdings" aria-label="期货委托">
                 <h2>委托</h2>
                 <div class="table-scroll"><table class="data-table">
-                  <thead><tr><th>编号</th><th>合约</th><th>方向</th><th>开平</th><th>手数</th><th>价格</th><th>状态</th><th>已成交</th><th>操作</th></tr></thead>
+                  <thead><tr><th>编号</th><th>合约</th><th>方向</th><th>开平</th><th>手数</th><th>价格</th><th>状态</th><th>已成交</th><th>归属</th><th>操作</th></tr></thead>
                   <tbody id="futures-orders"></tbody>
                 </table></div>
               </section>
@@ -967,10 +977,34 @@
                   <div><h3>事件</h3><ul id="futures-detail-events" class="futures-detail-list"></ul></div>
                 </div>
               </section>
+              <section class="trade-holdings" aria-label="策略与预算">
+                <div class="futures-risk-head">
+                  <div><h2>策略与预算</h2><p class="client-boundary">登记名称、负责人、交易范围、保证金预算与单合约持仓上限，每次修改生成新版本；只有「启用」的策略可归属委托，预算在下单事务内原子预占。未归属策略的委托计为手工委托，对账登记的柜台委托计为外部委托。</p></div>
+                  <button id="futures-strategy-new" class="secondary-button" type="button">新建策略</button>
+                </div>
+                <form id="futures-strategy-form" class="futures-limits hidden">
+                  <input type="hidden" id="strategy-id" />
+                  <label><span>名称</span><input id="strategy-name" maxlength="60" required /></label>
+                  <label><span>负责人</span><input id="strategy-owner" maxlength="60" /></label>
+                  <label><span>交易范围（逗号分隔，留空不限）</span><input id="strategy-symbols" maxlength="800" placeholder="rb, SHFE.hc2601" /></label>
+                  <label><span>保证金预算</span><input id="strategy-budget" type="number" min="0" step="0.01" required /></label>
+                  <label><span>单合约持仓上限（手）</span><input id="strategy-max-position" type="number" min="1" max="100000" step="1" required /></label>
+                  <label><span>说明（买卖条件、频率、停止条件）</span><input id="strategy-description" maxlength="500" /></label>
+                  <div class="trade-fill-actions futures-limits-actions">
+                    <button class="primary-button" type="submit">保存策略</button>
+                    <button id="futures-strategy-cancel" class="secondary-button" type="button">取消</button>
+                  </div>
+                </form>
+                <div class="table-scroll"><table class="data-table">
+                  <thead><tr><th>策略</th><th>负责人</th><th>状态</th><th>版本</th><th>范围</th><th>预算</th><th>占用 / 预占</th><th>剩余</th><th>持仓手数</th><th>操作</th></tr></thead>
+                  <tbody id="futures-strategies"><tr><td colspan="10" class="futures-empty">正在读取...</td></tr></tbody>
+                </table></div>
+              </section>
               <section class="trade-holdings" aria-label="调仓计划">
                 <div class="futures-risk-head">
                   <div><h2>调仓计划</h2><p class="client-boundary">填写目标持仓（每行：合约 多头手数 空头手数 [限价]），系统按当前持仓算差额，先平后开，并对每步做只读风控预检；提交时逐笔确认并重新检查。</p></div>
                   <form id="futures-plan-form" class="futures-inline-form">
+                    <select id="futures-plan-strategy" aria-label="计划归属策略"><option value="">手工（不归属策略）</option></select>
                     <button class="secondary-button" type="submit">生成计划</button>
                     <button id="futures-plan-submit" class="primary-button" type="button" disabled>提交通过的步骤</button>
                   </form>
@@ -995,8 +1029,8 @@
                   </form>
                 </div>
                 <div class="table-scroll"><table class="data-table">
-                  <thead><tr><th>编号</th><th>合约</th><th>方向</th><th>开平</th><th>手数</th><th>价格</th><th>状态</th><th>已成交</th><th>操作</th></tr></thead>
-                  <tbody id="futures-history"><tr><td colspan="9" class="futures-empty">选择条件后查询</td></tr></tbody>
+                  <thead><tr><th>编号</th><th>合约</th><th>方向</th><th>开平</th><th>手数</th><th>价格</th><th>状态</th><th>已成交</th><th>归属</th><th>操作</th></tr></thead>
+                  <tbody id="futures-history"><tr><td colspan="10" class="futures-empty">选择条件后查询</td></tr></tbody>
                 </table></div>
               </section>
               <section class="trade-holdings" aria-label="执行日报">

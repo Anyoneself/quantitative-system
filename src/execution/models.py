@@ -31,6 +31,7 @@ class OrderRequest:
     price: float | None = None
     client_order_id: str = field(default_factory=new_order_id)
     note: str = ""
+    strategy_id: str = ""  # 归属策略；为空表示手工委托（PORT-05）
 
     def validate(self) -> None:
         if self.direction not in DIRECTIONS:
@@ -62,6 +63,7 @@ class Order:
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     gateway: str = ""
+    strategy_id: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)

@@ -257,6 +257,39 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
             """,
         ),
     ),
+    (
+        8,
+        (
+            # 期货策略登记与版本（STR-01/02）、委托归属与策略预算（PORT-01/05）。
+            "ALTER TABLE execution_orders ADD COLUMN strategy_id TEXT",
+            "CREATE INDEX execution_orders_strategy_idx ON execution_orders(strategy_id)",
+            """
+            CREATE TABLE execution_strategies (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                owner TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                symbols TEXT NOT NULL DEFAULT '[]',
+                budget_margin REAL NOT NULL CHECK (budget_margin >= 0),
+                max_position_volume INTEGER NOT NULL CHECK (max_position_volume > 0),
+                status TEXT NOT NULL CHECK (status IN ('DRAFT', 'ACTIVE', 'PAUSED', 'ARCHIVED')),
+                version INTEGER NOT NULL CHECK (version > 0),
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE execution_strategy_versions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                strategy_id TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                payload TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                UNIQUE (strategy_id, version)
+            )
+            """,
+        ),
+    ),
 )
 
 

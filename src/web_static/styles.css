@@ -3363,3 +3363,9 @@ body.sidebar-collapsed .data-source-note { justify-content: center; padding: 10p
 .nav-badge { margin-left: auto; min-width: 20px; padding: 1px 6px; border-radius: 999px; font-size: 11px; font-weight: 700; text-align: center; color: #fff; background: var(--amber); }
 .nav-badge[data-severity="critical"] { background: var(--up); }
 .sidebar-collapsed .nav-badge { position: absolute; right: 6px; top: 6px; margin: 0; }
+
+/* ---------- 策略与预算 / 交易日历 ---------- */
+.ops-calendar { padding-top: 20px; border-top: 1px solid var(--line); margin-bottom: 24px; }
+#ops-holidays-status:empty { display: none; }
+#futures-form select { width: 100%; min-width: 0; height: 42px; border: 1px solid var(--line); border-radius: 5px; background: #fff; color: var(--text); padding: 0 12px; }
+#futures-view .trade-holdings table { min-width: 720px; }

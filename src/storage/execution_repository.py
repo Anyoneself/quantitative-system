@@ -12,7 +12,9 @@ from datetime import datetime, timezone
 ORDER_COLUMNS = (
     "order_id", "gateway", "symbol", "direction", "offset", "volume", "price", "status", "filled_volume",
     "avg_fill_price", "client_order_id", "note", "reject_reason", "risk_result", "created_at", "updated_at",
+    "strategy_id",
 )
+STRATEGY_STATUSES = ("DRAFT", "ACTIVE", "PAUSED", "ARCHIVED")
 
 
 def upsert_order(connection: sqlite3.Connection, order: dict, *, risk_result: dict | None = None) -> None:
@@ -41,6 +43,7 @@ def upsert_order(connection: sqlite3.Connection, order: dict, *, risk_result: di
             volume = CASE WHEN excluded.volume = 0 THEN execution_orders.volume ELSE excluded.volume END,
             note = CASE WHEN excluded.note = '' THEN execution_orders.note ELSE excluded.note END,
             risk_result = COALESCE(excluded.risk_result, execution_orders.risk_result),
+            strategy_id = COALESCE(NULLIF(excluded.strategy_id, ''), execution_orders.strategy_id),
             updated_at = excluded.updated_at
         """,
         row,
@@ -60,8 +63,12 @@ def find_order_by_client_id(connection: sqlite3.Connection, client_order_id: str
 
 
 def list_orders(connection: sqlite3.Connection, *, limit: int = 100, status: str | None = None,
-                symbol: str | None = None, since: float | None = None, until: float | None = None) -> list[dict]:
+                symbol: str | None = None, since: float | None = None, until: float | None = None,
+                strategy_id: str | None = None) -> list[dict]:
     clauses, params = [], []
+    if strategy_id:
+        clauses.append("strategy_id = ?")
+        params.append(strategy_id)
     if status:
         clauses.append("status = ?")
         params.append(status)
@@ -233,3 +240,105 @@ def list_orders_by_status(connection: sqlite3.Connection, *, gateway: str, statu
 def list_fills_by_gateway(connection: sqlite3.Connection, gateway: str) -> list[dict]:
     rows = connection.execute("SELECT * FROM execution_fills WHERE gateway = ? ORDER BY at, id", (gateway,)).fetchall()
     return [dict(row) for row in rows]
+
+
+# ---------- 策略登记（STR-01/02）与预算占用（PORT-01） ----------
+def list_strategies(connection: sqlite3.Connection, *, include_archived: bool = True) -> list[dict]:
+    clause = "" if include_archived else "WHERE status != 'ARCHIVED'"
+    rows = connection.execute(f"SELECT * FROM execution_strategies {clause} ORDER BY created_at").fetchall()
+    return [_strategy_from_row(row) for row in rows]
+
+
+def get_strategy(connection: sqlite3.Connection, strategy_id: str) -> dict | None:
+    row = connection.execute("SELECT * FROM execution_strategies WHERE id = ?", (strategy_id,)).fetchone()
+    return _strategy_from_row(row) if row else None
+
+
+def insert_strategy(connection: sqlite3.Connection, record: dict) -> dict:
+    connection.execute(
+        """
+        INSERT INTO execution_strategies(id, name, owner, description, symbols, budget_margin, max_position_volume,
+                                         status, version, created_at, updated_at)
+        VALUES (:id, :name, :owner, :description, :symbols, :budget_margin, :max_position_volume, :status, 1,
+                :created_at, :created_at)
+        """,
+        {**record, "symbols": json.dumps(record["symbols"], ensure_ascii=False)},
+    )
+    _insert_strategy_version(connection, record["id"], 1, record, record["created_at"])
+    return get_strategy(connection, record["id"])
+
+
+def update_strategy(connection: sqlite3.Connection, strategy_id: str, changes: dict, now: float) -> dict:
+    current = get_strategy(connection, strategy_id)
+    if current is None:
+        raise LookupError("策略不存在。")
+    merged = {**current, **changes}
+    version = current["version"] + 1
+    connection.execute(
+        """
+        UPDATE execution_strategies SET name = ?, owner = ?, description = ?, symbols = ?, budget_margin = ?,
+            max_position_volume = ?, version = ?, updated_at = ? WHERE id = ?
+        """,
+        (merged["name"], merged["owner"], merged["description"], json.dumps(merged["symbols"], ensure_ascii=False),
+         merged["budget_margin"], merged["max_position_volume"], version, now, strategy_id),
+    )
+    _insert_strategy_version(connection, strategy_id, version, merged, now)
+    return get_strategy(connection, strategy_id)
+
+
+def set_strategy_status(connection: sqlite3.Connection, strategy_id: str, status: str, now: float) -> dict:
+    if status not in STRATEGY_STATUSES:
+        raise ValueError("状态非法。")
+    connection.execute("UPDATE execution_strategies SET status = ?, updated_at = ? WHERE id = ?", (status, now, strategy_id))
+    record = get_strategy(connection, strategy_id)
+    if record is None:
+        raise LookupError("策略不存在。")
+    return record
+
+
+def list_strategy_versions(connection: sqlite3.Connection, strategy_id: str) -> list[dict]:
+    rows = connection.execute(
+        "SELECT version, payload, created_at FROM execution_strategy_versions WHERE strategy_id = ? ORDER BY version DESC",
+        (strategy_id,)).fetchall()
+    return [{"version": int(row["version"]), "payload": json.loads(row["payload"]), "created_at": row["created_at"]}
+            for row in rows]
+
+
+def strategy_exposure(connection: sqlite3.Connection, strategy_id: str) -> dict:
+    """按档案推导某策略的净持仓（按成交）与未完成开仓委托（预占），供预算检查与展示。"""
+    positions: dict[str, dict] = {}
+    rows = connection.execute(
+        """
+        SELECT f.symbol, f.direction, f.offset, f.volume, f.price
+        FROM execution_fills f JOIN execution_orders o ON o.order_id = f.order_id
+        WHERE o.strategy_id = ? ORDER BY f.at, f.id
+        """,
+        (strategy_id,)).fetchall()
+    for row in rows:
+        item = positions.setdefault(row["symbol"], {"long": 0, "short": 0, "last_price": 0.0})
+        side = "long" if (row["direction"] == "LONG") == (row["offset"] == "OPEN") else "short"
+        item[side] += int(row["volume"]) if row["offset"] == "OPEN" else -int(row["volume"])
+        item["last_price"] = float(row["price"])
+    pending = connection.execute(
+        """
+        SELECT symbol, direction, price, volume - filled_volume AS remaining FROM execution_orders
+        WHERE strategy_id = ? AND offset = 'OPEN' AND status IN ('PENDING', 'SUBMITTED', 'PARTIAL', 'UNKNOWN')
+        """,
+        (strategy_id,)).fetchall()
+    return {"positions": positions,
+            "pending_opens": [{"symbol": r["symbol"], "direction": r["direction"], "price": r["price"],
+                               "remaining": int(r["remaining"])} for r in pending]}
+
+
+def _insert_strategy_version(connection: sqlite3.Connection, strategy_id: str, version: int, record: dict, now: float) -> None:
+    payload = {key: record[key] for key in ("name", "owner", "description", "symbols", "budget_margin", "max_position_volume")}
+    connection.execute(
+        "INSERT INTO execution_strategy_versions(strategy_id, version, payload, created_at) VALUES (?, ?, ?, ?)",
+        (strategy_id, version, json.dumps(payload, ensure_ascii=False), now),
+    )
+
+
+def _strategy_from_row(row: sqlite3.Row) -> dict:
+    data = dict(row)
+    data["symbols"] = json.loads(data.get("symbols") or "[]")
+    return data

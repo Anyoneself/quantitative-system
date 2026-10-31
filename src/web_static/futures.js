@@ -19,6 +19,7 @@ let futuresRequestVersion = 0;
 let futuresPollTimer = null;
 let futuresReport = null;
 let futuresPlan = null;
+let futuresStrategies = [];
 
 function futuresVisible() {
   return currentPage === "trade" && typeof tradeView !== "undefined" && tradeView === "futures";
@@ -91,17 +92,23 @@ async function loadFuturesSnapshot() {
   const version = ++futuresRequestVersion;
   if (!document.querySelector("#futures-positions tr")) {
     futuresEmptyRow(document.querySelector("#futures-positions"), 5, "正在读取...");
-    futuresEmptyRow(document.querySelector("#futures-orders"), 9, "正在读取...");
+    futuresEmptyRow(document.querySelector("#futures-orders"), 10, "正在读取...");
     futuresEmptyRow(document.querySelector("#futures-fills"), 6, "正在读取...");
     setText("#futures-snapshot-time", "正在读取...");
   }
   try {
-    const payload = await futuresRequest("/snapshot");
+    const [payload, strategies] = await Promise.all([
+      futuresRequest("/snapshot"),
+      futuresRequest("/strategies").catch(() => null),
+    ]);
     if (version !== futuresRequestVersion) return;
+    if (strategies) renderFuturesStrategies(strategies.strategies || []);
     renderFuturesSnapshot(payload);
   } catch (error) {
     if (version !== futuresRequestVersion) return;
+    const last = document.querySelector("#futures-snapshot-time").textContent.replace(/^读取于 /, "");
     setFuturesMessage(`读取执行快照失败：${error.message}`, "error");
+    if (last && !/读取/.test(last)) setText("#futures-snapshot-time", `读取失败，显示的是 ${last} 的数据，可能已过期`);
   } finally {
     if (version === futuresRequestVersion) scheduleFuturesPoll();
   }
@@ -214,14 +221,23 @@ function futuresOrderCells(order, options) {
     futuresIdCell(String(order.order_id)), order.symbol, futuresDirectionLabel(order.direction),
     FUTURES_OFFSET_LABELS[order.offset] || order.offset, String(order.volume),
     order.price === null || order.price === undefined ? "市价" : formatOptionalNumber(order.price),
-    futuresStatusNode(order), filled, futuresActionCell(order, options),
+    futuresStatusNode(order), filled, futuresOwnerLabel(order), futuresActionCell(order, options),
   ];
+}
+
+function futuresOwnerLabel(order) {
+  if (order.strategy_id) {
+    const strategy = futuresStrategies.find((item) => item.id === order.strategy_id);
+    return strategy ? `${strategy.name}` : `策略 ${order.strategy_id}`;
+  }
+  if ((order.note || "").startsWith("对账同步")) return "外部";
+  return "手工";
 }
 
 function renderFuturesOrders(orders) {
   const body = document.querySelector("#futures-orders");
   if (!orders.length) {
-    futuresEmptyRow(body, 9, "暂无委托");
+    futuresEmptyRow(body, 10, "暂无委托");
     return;
   }
   const sorted = [...orders].sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
@@ -328,16 +344,16 @@ async function loadFuturesHistory() {
   const params = new URLSearchParams({ limit: "200" });
   if (date) params.set("date", date);
   if (status) params.set("status", status);
-  futuresEmptyRow(body, 9, "正在读取档案...");
+  futuresEmptyRow(body, 10, "正在读取档案...");
   try {
     const payload = await futuresRequest(`/orders?${params}`);
     if (!payload.orders.length) {
-      futuresEmptyRow(body, 9, "档案中没有匹配的委托");
+      futuresEmptyRow(body, 10, "档案中没有匹配的委托");
       return;
     }
     body.replaceChildren(...payload.orders.map((order) => futuresRow(futuresOrderCells(order, { allowCancel: false }))));
   } catch (error) {
-    futuresEmptyRow(body, 9, `读取档案失败：${error.message}`);
+    futuresEmptyRow(body, 10, `读取档案失败：${error.message}`);
   }
 }
 
@@ -522,8 +538,10 @@ document.querySelector("#futures-form").addEventListener("submit", async (event)
   if (futuresStatus?.live && !window.confirm(`即将通过 CTP 通道发送真实委托：\n${summary}\n确定发送？`)) return;
   const clientOrderId = typeof createClientRequestId === "function" ? createClientRequestId() : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
   const ok = await runFuturesAction(async () => {
+    const strategyId = document.querySelector("#futures-strategy").value;
     const payload = await futuresRequest("/order", {
       symbol, direction: futuresDirection, offset, volume, price, note, client_order_id: clientOrderId,
+      ...(strategyId ? { strategy_id: strategyId } : {}),
     });
     const order = payload.order;
     const label = FUTURES_STATUS_LABELS[order.status] || order.status;
@@ -552,8 +570,13 @@ document.querySelector("#futures-mark-form").addEventListener("submit", async (e
 document.querySelector("#futures-connect-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const baseUrl = document.querySelector("#futures-gateway-url").value.trim() || "http://127.0.0.1:8765";
+  if (futuresRisk?.limits_defaults) {
+    setFuturesError("实盘前必须先保存风控限额：默认值未经你确认，不能作为实盘限额。");
+    return;
+  }
+  if (!window.confirm(`实盘发布确认：\n通道 ${baseUrl}\n限额版本 v${futuresRisk?.limits_revision ?? "?"}\n连接后将形成发布记录，之后的委托会发送到真实通道并逐笔确认。确定？`)) return;
   await runFuturesAction(async () => {
-    const payload = await futuresRequest("/connect", { base_url: baseUrl });
+    const payload = await futuresRequest("/connect", { base_url: baseUrl, confirm: true });
     renderFuturesStatus(payload.status);
     renderFuturesReconcile(payload.reconcile);
     setFuturesMessage("已切换到 CTP 期货通道并完成对账：之后的委托会发送到真实通道，每笔都需在弹窗中确认。", "ok");
@@ -761,7 +784,8 @@ document.querySelector("#futures-plan-form").addEventListener("submit", async (e
     return;
   }
   await runFuturesAction(async () => {
-    const payload = await futuresRequest("/plan", { targets });
+    const strategyId = document.querySelector("#futures-plan-strategy").value;
+    const payload = await futuresRequest("/plan", { targets, ...(strategyId ? { strategy_id: strategyId } : {}) });
     renderFuturesPlan(payload.plan);
   }, "生成计划失败");
 });
@@ -781,6 +805,7 @@ document.querySelector("#futures-plan-submit").addEventListener("click", async (
         const payload = await futuresRequest("/order", {
           symbol: step.symbol, direction: step.direction, offset: step.offset, volume: step.volume,
           price: step.price ?? null, note: `调仓计划第 ${step.step} 步`, client_order_id: clientOrderId,
+          ...(step.strategy_id ? { strategy_id: step.strategy_id } : {}),
         });
         results.push(`${step.step}. ${FUTURES_STATUS_LABELS[payload.order.status] || payload.order.status}${payload.order.reject_reason ? `：${payload.order.reject_reason}` : ""}`);
         if (payload.order.status === "REJECTED" || payload.order.status === "UNKNOWN") break;  // 不在异常后继续加风险
@@ -795,6 +820,102 @@ document.querySelector("#futures-plan-submit").addEventListener("click", async (
     document.querySelector("#futures-plan-steps").replaceChildren();
     futuresEmptyRow(document.querySelector("#futures-plan-steps"), 8, "计划已提交，请重新生成以查看剩余差额");
   }, "调仓提交中断");
+});
+
+// ---------- 策略与预算 ----------
+const FUTURES_STRATEGY_STATUS = { DRAFT: "草稿", ACTIVE: "启用", PAUSED: "暂停", ARCHIVED: "归档" };
+
+function renderFuturesStrategies(strategies) {
+  futuresStrategies = strategies;
+  const body = document.querySelector("#futures-strategies");
+  const selects = [document.querySelector("#futures-strategy"), document.querySelector("#futures-plan-strategy")];
+  selects.forEach((select) => {
+    const current = select.value;
+    const first = select.options[0];
+    select.replaceChildren(first);
+    strategies.filter((item) => item.status === "ACTIVE").forEach((item) => {
+      const option = document.createElement("option");
+      option.value = item.id;
+      option.textContent = `${item.name} v${item.version}（剩余预算 ${formatOptionalNumber(item.usage.budget_left, 0)}）`;
+      select.append(option);
+    });
+    if ([...select.options].some((option) => option.value === current)) select.value = current;
+  });
+  if (!strategies.length) {
+    futuresEmptyRow(body, 10, "尚未登记策略；未归属策略的委托按手工委托记录");
+    return;
+  }
+  body.replaceChildren(...strategies.map((item) => {
+    const status = document.createElement("span");
+    status.className = "futures-order-status";
+    status.dataset.status = item.status === "ACTIVE" ? "FILLED" : item.status === "PAUSED" ? "SUBMITTED" : "CANCELLED";
+    status.textContent = FUTURES_STRATEGY_STATUS[item.status] || item.status;
+    const actions = document.createElement("div");
+    actions.className = "futures-row-actions";
+    const edit = document.createElement("button");
+    edit.type = "button";
+    edit.className = "text-button futures-detail-button";
+    edit.textContent = "编辑";
+    edit.addEventListener("click", () => openFuturesStrategyForm(item));
+    actions.append(edit);
+    const transitions = { DRAFT: ["ACTIVE", "ARCHIVED"], ACTIVE: ["PAUSED", "ARCHIVED"], PAUSED: ["ACTIVE", "ARCHIVED"], ARCHIVED: [] };
+    (transitions[item.status] || []).forEach((next) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "secondary-button futures-cancel";
+      button.textContent = FUTURES_STRATEGY_STATUS[next];
+      button.addEventListener("click", () => changeFuturesStrategyStatus(item, next));
+      actions.append(button);
+    });
+    return futuresRow([
+      item.name, item.owner || "--", status, `v${item.version}`, item.symbols.length ? item.symbols.join(", ") : "不限",
+      formatOptionalNumber(item.budget_margin, 0),
+      `${formatOptionalNumber(item.usage.margin_used, 0)} / ${formatOptionalNumber(item.usage.margin_reserved, 0)}`,
+      formatOptionalNumber(item.usage.budget_left, 0), String(item.usage.held_lots), actions,
+    ]);
+  }));
+}
+
+function openFuturesStrategyForm(item) {
+  document.querySelector("#strategy-id").value = item?.id || "";
+  document.querySelector("#strategy-name").value = item?.name || "";
+  document.querySelector("#strategy-owner").value = item?.owner || "";
+  document.querySelector("#strategy-symbols").value = (item?.symbols || []).join(", ");
+  document.querySelector("#strategy-budget").value = item?.budget_margin ?? "";
+  document.querySelector("#strategy-max-position").value = item?.max_position_volume ?? "";
+  document.querySelector("#strategy-description").value = item?.description || "";
+  document.querySelector("#futures-strategy-form").classList.remove("hidden");
+  document.querySelector("#strategy-name").focus();
+}
+
+async function changeFuturesStrategyStatus(item, next) {
+  if (next === "ACTIVE" && !window.confirm(`启用策略「${item.name}」v${item.version}：之后归属该策略的委托将受其预算与范围约束，并可以实际发送。确定？`)) return;
+  await runFuturesAction(async () => {
+    await futuresRequest(`/strategies/${encodeURIComponent(item.id)}/status`, { status: next });
+    showToast(`策略已${FUTURES_STRATEGY_STATUS[next]}`);
+  }, "状态未更新");
+}
+
+document.querySelector("#futures-strategy-new").addEventListener("click", () => openFuturesStrategyForm(null));
+document.querySelector("#futures-strategy-cancel").addEventListener("click", () => {
+  document.querySelector("#futures-strategy-form").classList.add("hidden");
+});
+document.querySelector("#futures-strategy-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const id = document.querySelector("#strategy-id").value;
+  const body = {
+    name: document.querySelector("#strategy-name").value.trim(),
+    owner: document.querySelector("#strategy-owner").value.trim(),
+    description: document.querySelector("#strategy-description").value.trim(),
+    symbols: document.querySelector("#strategy-symbols").value.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean),
+    budget_margin: Number(document.querySelector("#strategy-budget").value),
+    max_position_volume: Number(document.querySelector("#strategy-max-position").value),
+  };
+  await runFuturesAction(async () => {
+    const payload = await futuresRequest(id ? `/strategies/${encodeURIComponent(id)}` : "/strategies", body);
+    document.querySelector("#futures-strategy-form").classList.add("hidden");
+    showToast(`策略「${payload.strategy.name}」已保存为 v${payload.strategy.version}`);
+  }, "策略未保存");
 });
 
 (() => {

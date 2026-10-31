@@ -101,6 +101,7 @@ class SimulationGateway(ExecutionGateway):
                 client_order_id=request.client_order_id,
                 note=request.note,
                 gateway=self.name,
+                strategy_id=request.strategy_id,
             )
             if request.offset == "CLOSE" and not self._closable(request):
                 order.status = "REJECTED"
@@ -204,7 +205,8 @@ class SimulationGateway(ExecutionGateway):
                     offset=data["offset"], volume=int(data["volume"]), price=data.get("price"), status="SUBMITTED",
                     filled_volume=int(data.get("filled_volume") or 0), client_order_id=data.get("client_order_id") or "",
                     note=data.get("note") or "", created_at=float(data.get("created_at") or 0.0),
-                    updated_at=float(data.get("updated_at") or 0.0), gateway=self.name)
+                    updated_at=float(data.get("updated_at") or 0.0), gateway=self.name,
+                    strategy_id=data.get("strategy_id") or "")
             return {"fills": len(self._fills), "open_orders": len(self._orders), "positions": len(self._positions),
                     "realized_pnl": self._realized_pnl}
 

@@ -15,13 +15,18 @@ async function loadOpsView() {
   setText("#ops-summary", "正在检查...");
   if (!document.querySelector("#ops-health-grid .ops-card")) renderOpsPlaceholder("#ops-health-grid", "正在检查运行健康...");
   if (!document.querySelector("#ops-data-grid .ops-card")) renderOpsPlaceholder("#ops-data-grid", "正在检查数据健康...");
-  const [health, events, data, backups, alerts] = await Promise.allSettled([
+  const [health, events, data, backups, alerts, holidays] = await Promise.allSettled([
     requestJson("/api/ops/health", { cache: "no-store" }),
     requestJson(`/api/execution/events?${opsEventQuery()}`, { cache: "no-store" }),
     requestJson("/api/ops/data-health", { cache: "no-store" }),
     requestJson("/api/ops/backups", { cache: "no-store" }),
     requestJson("/api/execution/alerts", { cache: "no-store" }),
+    requestJson("/api/execution/holidays", { cache: "no-store" }),
   ]);
+  if (holidays.status === "fulfilled" && !opsHolidaysDirty) {
+    document.querySelector("#ops-holidays").value = (holidays.value.holidays || []).join("\n");
+    setText("#ops-holidays-status", `已登记 ${(holidays.value.holidays || []).length} 天`);
+  }
   if (version !== opsRequestVersion) return;
   if (health.status === "fulfilled") renderOpsHealth(health.value);
   else setText("#ops-summary", `运行健康检查失败：${health.reason?.message || "未知错误"}`);
@@ -44,6 +49,23 @@ function opsEventQuery() {
 }
 
 let opsAlertsDirty = false;
+let opsHolidaysDirty = false;
+
+document.querySelector("#ops-holidays").addEventListener("input", () => { opsHolidaysDirty = true; });
+document.querySelector("#ops-holidays-save").addEventListener("click", async () => {
+  const dates = document.querySelector("#ops-holidays").value.split(/[\s,，]+/).map((item) => item.trim()).filter(Boolean);
+  try {
+    const payload = await requestJson("/api/execution/holidays", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ dates }),
+    });
+    opsHolidaysDirty = false;
+    document.querySelector("#ops-holidays").value = payload.holidays.join("\n");
+    setText("#ops-holidays-status", `已登记 ${payload.holidays.length} 天`);
+    showToast("节假日日历已保存");
+  } catch (error) {
+    setText("#ops-holidays-status", `保存失败：${error.message}`);
+  }
+});
 
 function renderOpsPlaceholder(selector, text) {
   const grid = document.querySelector(selector);
