@@ -44,7 +44,7 @@ function setFuturesError(message) {
 function setFuturesBusy(busy) {
   futuresBusy = busy;
   renderFuturesStatus(futuresStatus);
-  ["#futures-submit", "#futures-mark-submit", "#futures-refresh", "#futures-limits-save", "#futures-halt-confirm"]
+  ["#futures-submit", "#futures-mark-submit", "#futures-refresh", "#futures-limits-save", "#futures-halt-confirm", "#futures-reconcile"]
     .forEach((selector) => { document.querySelector(selector).disabled = busy; });
   document.querySelectorAll(".futures-cancel").forEach((button) => {
     button.disabled = busy || button.dataset.terminal === "true";
@@ -548,7 +548,8 @@ document.querySelector("#futures-connect-form").addEventListener("submit", async
   await runFuturesAction(async () => {
     const payload = await futuresRequest("/connect", { base_url: baseUrl });
     renderFuturesStatus(payload.status);
-    setFuturesMessage("已切换到 CTP 期货通道：之后的委托会发送到真实通道，每笔都需在弹窗中确认。", "ok");
+    renderFuturesReconcile(payload.reconcile);
+    setFuturesMessage("已切换到 CTP 期货通道并完成对账：之后的委托会发送到真实通道，每笔都需在弹窗中确认。", "ok");
     showToast("已连接 CTP 网关");
   }, "未切换到 CTP 通道");
 });
@@ -562,6 +563,56 @@ document.querySelector("#futures-disconnect").addEventListener("click", async ()
 });
 
 document.querySelector("#futures-refresh").addEventListener("click", () => loadFuturesSnapshot());
+
+// ---------- 对账核实 ----------
+function renderFuturesReconcile(result) {
+  const box = document.querySelector("#futures-reconcile-result");
+  box.replaceChildren();
+  if (!result) {
+    box.classList.add("hidden");
+    return;
+  }
+  const head = document.createElement("strong");
+  head.dataset.allowed = String(Boolean(result.ok));
+  head.textContent = result.error ? `对账未完成：${result.error}` : result.summary;
+  box.append(head);
+  const list = document.createElement("ul");
+  list.className = "futures-detail-list";
+  (result.resolved || []).forEach((item) => list.append(futuresListItem(
+    `已核实 ${item.order_id}（${item.symbol}）：${FUTURES_STATUS_LABELS[item.from] || item.from} → ${FUTURES_STATUS_LABELS[item.to] || item.to}`)));
+  (result.unverified || []).forEach((item) => {
+    const li = futuresListItem(`未核实 ${item.order_id}（${item.symbol}）：结果未知，请到通道侧查询后再决定是否重发`);
+    li.dataset.severity = "critical";
+    list.append(li);
+  });
+  (result.external || []).forEach((item) => {
+    const li = futuresListItem(`外部委托 ${item.order_id}（${item.symbol} ${item.volume} 手，${FUTURES_STATUS_LABELS[item.status] || item.status}）：本系统未记录，已登记但不归属策略`);
+    li.dataset.severity = "warning";
+    list.append(li);
+  });
+  (result.position_differences || []).forEach((item) => {
+    const li = futuresListItem(`持仓差异 ${item.symbol}：档案多 ${item.archive_long} / 空 ${item.archive_short}，通道多 ${item.gateway_long} / 空 ${item.gateway_short}`);
+    li.dataset.severity = "warning";
+    list.append(li);
+  });
+  (result.stale_open_orders || []).forEach((item) => list.append(futuresListItem(
+    `历史未完成委托 ${item.order_id}（${item.symbol}）柜台今日无记录，请人工确认后处理`)));
+  if (result.auto_halted) {
+    const li = futuresListItem("已自动暂停新增委托，核实完成后请手动恢复。");
+    li.dataset.severity = "critical";
+    list.append(li);
+  }
+  if (list.children.length) box.append(list);
+  box.classList.remove("hidden");
+}
+
+document.querySelector("#futures-reconcile").addEventListener("click", async () => {
+  await runFuturesAction(async () => {
+    const payload = await futuresRequest("/reconcile", {});
+    renderFuturesReconcile(payload.reconcile);
+    showToast(payload.reconcile.ok ? "对账完成，无未核实委托" : "对账发现未核实委托");
+  }, "对账失败");
+});
 
 document.querySelector("#futures-limits-toggle").addEventListener("click", async () => {
   const form = document.querySelector("#futures-limits-form");

@@ -484,7 +484,7 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
                 try:
                     payload = self._read_json()
                 except json.JSONDecodeError:
-                    if parts[:1] in (["connect"], ["disconnect"]) or (len(parts) == 3 and parts[2] == "ack"):
+                    if parts[:1] in (["connect"], ["disconnect"], ["reconcile"]) or (len(parts) == 3 and parts[2] == "ack"):
                         payload = {}
                     else:
                         raise
@@ -762,6 +762,10 @@ def _execution_mutation(service, parts: list[str], payload: dict):
         return {"risk": service.save_limits(payload)}
     if parts == ["halt"]:
         return service.set_halt(payload)
+    if parts == ["reconcile"]:
+        if payload:
+            raise ExecutionError("BAD_REQUEST", "对账不接受参数。")
+        return {"reconcile": service.reconcile(trigger="manual")}
     if len(parts) == 3 and parts[0] == "events" and parts[2] == "ack":
         return service.acknowledge_event(parts[1])
     return None

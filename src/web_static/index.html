@@ -115,11 +115,11 @@
               <span class="nav-label">系统设置</span>
             </button>
           </div>
-          <div class="data-source-note" title="本机账户只读快照，实盘下单未启用。">
+          <div class="data-source-note" title="股票侧为本机账户只读快照；期货侧默认本地模拟，显式连接 CTP 后才发送真实委托。">
             <span class="status-dot"></span>
             <div>
               <strong>公开行情数据</strong>
-              <small>免登录数据源 · 实盘下单未启用</small>
+              <small>免登录数据源 · 期货实盘需显式连接 CTP</small>
             </div>
           </div>
         </div>
@@ -839,9 +839,11 @@
                   <div class="trade-fill-actions">
                     <button id="futures-halt" class="secondary-button" type="button">暂停新增委托</button>
                     <button id="futures-resume" class="secondary-button hidden" type="button">恢复新增委托</button>
+                    <button id="futures-reconcile" class="secondary-button" type="button">对账核实</button>
                     <button id="futures-limits-toggle" class="text-button" type="button" aria-expanded="false" aria-controls="futures-limits-form">编辑限额</button>
                   </div>
                 </div>
+                <div id="futures-reconcile-result" class="futures-risk-result hidden" aria-live="polite"></div>
                 <div class="futures-risk-gauges">
                   <div><span>当日实现盈亏 / 停机线</span><strong id="futures-daily-pnl">--</strong></div>
                   <div><span>占用保证金 / 上限</span><strong id="futures-margin-usage">--</strong></div>

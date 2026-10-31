@@ -214,3 +214,22 @@ def rekey_order(connection: sqlite3.Connection, old_id: str, new_id: str) -> Non
     """通道返回了自己的委托编号时，把发送前落库的意图记录改用通道编号，保持一条档案。"""
     connection.execute("UPDATE execution_orders SET order_id = ? WHERE order_id = ?", (new_id, old_id))
     connection.execute("UPDATE execution_events SET order_id = ? WHERE order_id = ?", (new_id, old_id))
+
+
+def list_orders_by_status(connection: sqlite3.Connection, *, gateway: str, statuses: tuple[str, ...],
+                          since: float | None = None) -> list[dict]:
+    marks = ", ".join("?" for _ in statuses)
+    params: list = [gateway, *statuses]
+    clause = ""
+    if since is not None:
+        clause = " AND created_at >= ?"
+        params.append(since)
+    rows = connection.execute(
+        f"SELECT * FROM execution_orders WHERE gateway = ? AND status IN ({marks}){clause} ORDER BY created_at",
+        params).fetchall()
+    return [_order_from_row(row) for row in rows]
+
+
+def list_fills_by_gateway(connection: sqlite3.Connection, gateway: str) -> list[dict]:
+    rows = connection.execute("SELECT * FROM execution_fills WHERE gateway = ? ORDER BY at, id", (gateway,)).fetchall()
+    return [dict(row) for row in rows]

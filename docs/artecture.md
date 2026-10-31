@@ -122,8 +122,13 @@ GET/POST /api/execution/risk  限额读取 / 乐观版本保存（CONFIG_CONFLIC
 POST /api/execution/halt      暂停新增 / 恢复（需原因，写 critical / info 事件）
 GET /api/execution/events, POST /api/execution/events/<id>/ack   事件列表与人工确认
 GET /api/execution/report?date=  日报：委托 / 成交 / 风控拒绝 / 结果未知 / 名义金额 / 实现盈亏 + Markdown
-GET /api/ops/health           api/ops.py：数据库、执行层、CTP sidecar、榜单调度、研究进程、后台观察、市场环境、只读桥
+POST /api/execution/reconcile 对账核实（连接 CTP 后自动执行一次）：按通道状态核实档案中未完成 / 结果未知的委托，
+                              登记本系统未记录的外部委托，比较档案成交推导持仓与通道持仓；仍有未核实委托则自动暂停新增
+GET /api/ops/health           api/ops.py：数据库、执行层、CTP sidecar、对账核实、榜单调度、研究进程、后台观察、市场环境、只读桥
 ```
+
+重启恢复（OPS-04）：模拟执行器首次使用时按档案重放成交重建持仓与实现盈亏、恢复未完成挂单（需重新设置标记价才撮合）；
+真实通道的状态以柜台为准，不从档案重建，只做对账。对账不自动抹平差异：外部委托只登记并告警，持仓差异只展示。
 
 限额默认值只用于首次展示并在页面标明“未保存”，不代表适合用户；暂停新增只阻断开仓，平仓与撤单仍允许；
 事件确认只表示有人处理，不改变委托状态。`/api/execution/*` 与研究接口一样只接受同源本机访问。
@@ -201,11 +206,11 @@ quantitative-system/
 │   ├── execution/                  # 券商无关的期货执行层（模拟执行器 + CTP 适配器）
 │   │   ├── __init__.py              # 执行层包标识
 │   │   ├── models.py                # 委托请求/委托/成交/持仓/账户数据模型，期货口径（LONG/SHORT、OPEN/CLOSE、手数）
-│   │   ├── gateway.py               # ExecutionGateway 抽象接口与 SimulationGateway 本地撮合（限价穿越、市价按标记价、T+0、保证金与实现盈亏、挂单重撮合）
+│   │   ├── gateway.py               # ExecutionGateway 抽象接口与 SimulationGateway 本地撮合（限价穿越、市价按标记价、T+0、保证金与实现盈亏、挂单重撮合、按档案重放恢复）
 │   │   ├── contracts.py             # 常见期货品种的合约乘数与近似保证金率，按品种前缀匹配，供模拟估算
 │   │   ├── ctp_gateway.py           # CtpGateway：经本机 HTTP 调用 tqsdk sidecar，映射委托状态/持仓/账户/成交；不可达时报错不回落
 │   │   ├── risk.py                  # 下单前风控：限额校验、暂停新增、保证金/持仓/频率/白名单/当日亏损逐项检查并返回可解释结果
-│   │   └── service.py               # ExecutionService：持有当前网关、标记价、风控门禁、意图先落库再发送、档案/事件/追溯/日报、显式 connect_live / use_simulation
+│   │   └── service.py               # ExecutionService：持有当前网关、标记价、风控门禁、意图先落库再发送、档案/事件/追溯/日报、重启恢复与对账核实（未核实则自动暂停）、显式 connect_live / use_simulation
 │   ├── desktop/                    # 仅在本机开放的同花顺只读连接
 │   │   ├── __init__.py              # 本机连接包标识
 │   │   ├── macos.py                 # 固定客户端启动、版本和权限检查、隔离进程内的只读辅助功能采集；trade-form / fill-order 动作转交 trade_form.py

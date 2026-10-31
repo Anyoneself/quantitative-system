@@ -180,6 +180,34 @@ class SimulationGateway(ExecutionGateway):
         if position.long_volume == 0 and position.short_volume == 0:
             self._positions.pop(order.symbol, None)
 
+    def restore_state(self, *, fills: list[dict], open_orders: list[dict]) -> dict:
+        """服务重启后按档案重建模拟盘：按时间顺序重放成交得到持仓与实现盈亏，恢复未完成挂单等待撮合。
+
+        只用于模拟执行器（真实通道的状态以柜台为准）。重放不发任何委托，不改变档案。
+        """
+        with self._lock:
+            self._orders.clear()
+            self._fills.clear()
+            self._positions.clear()
+            self._realized_pnl = 0.0
+            for fill in sorted(fills, key=lambda item: (float(item.get("at") or 0.0), item.get("id", 0))):
+                order = Order(order_id=str(fill["order_id"]), symbol=fill["symbol"], direction=fill["direction"],
+                              offset=fill["offset"], volume=int(fill["volume"]), price=float(fill["price"]),
+                              status="FILLED", filled_volume=int(fill["volume"]), avg_fill_price=float(fill["price"]),
+                              gateway=self.name)
+                self._fills.append(Fill(order.order_id, order.symbol, order.direction, order.offset, order.volume,
+                                        float(fill["price"]), at=float(fill.get("at") or 0.0)))
+                self._update_position(order, float(fill["price"]))
+            for data in open_orders:
+                self._orders[str(data["order_id"])] = Order(
+                    order_id=str(data["order_id"]), symbol=data["symbol"], direction=data["direction"],
+                    offset=data["offset"], volume=int(data["volume"]), price=data.get("price"), status="SUBMITTED",
+                    filled_volume=int(data.get("filled_volume") or 0), client_order_id=data.get("client_order_id") or "",
+                    note=data.get("note") or "", created_at=float(data.get("created_at") or 0.0),
+                    updated_at=float(data.get("updated_at") or 0.0), gateway=self.name)
+            return {"fills": len(self._fills), "open_orders": len(self._orders), "positions": len(self._positions),
+                    "realized_pnl": self._realized_pnl}
+
     def retry_open_orders(self) -> int:
         """行情更新后重新尝试撮合所有挂单，返回新成交的笔数。"""
         with self._lock:

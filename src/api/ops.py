@@ -82,7 +82,27 @@ def _check_execution(service) -> list[dict]:
             items.append(_item("ctp_sidecar", "CTP sidecar", "critical", f"不可达：{exc}"))
     else:
         items.append(_item("ctp_sidecar", "CTP sidecar", "unknown", "未连接真实通道，未检查"))
+    items.append(_check_reconcile(summary.get("last_reconcile"), summary.get("last_recovery")))
     return items
+
+
+def _check_reconcile(reconcile: dict | None, recovery: dict | None) -> dict:
+    if reconcile is None:
+        note = ""
+        if recovery and recovery.get("restored"):
+            note = f"；模拟盘已按档案恢复（成交 {recovery.get('fills', 0)} 笔，挂单 {recovery.get('open_orders', 0)} 笔）"
+        return _item("reconcile", "对账核实", "unknown", "本次运行尚未对账；连接 CTP 后会自动对账，也可在期货交易页手动触发" + note,
+                     {"recovery": recovery})
+    unverified = len(reconcile.get("unverified", []))
+    external = len(reconcile.get("external", []))
+    differences = len(reconcile.get("position_differences", []))
+    when = datetime.fromtimestamp(reconcile["checked_at"]).strftime("%H:%M:%S")
+    if unverified:
+        return _item("reconcile", "对账核实", "critical", f"{when} 仍有 {unverified} 笔结果未知的委托未核实"
+                     + ("，已自动暂停新增" if reconcile.get("auto_halted") else ""), reconcile)
+    if external or differences:
+        return _item("reconcile", "对账核实", "warning", f"{when} 外部委托 {external} 笔，持仓差异 {differences} 个合约，请人工处理", reconcile)
+    return _item("reconcile", "对账核实", "ok", f"{when} 档案与通道一致（核实 {len(reconcile.get('resolved', []))} 笔）", reconcile)
 
 
 def _check_scheduler(scheduler) -> dict:

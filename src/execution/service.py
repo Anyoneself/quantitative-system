@@ -41,6 +41,9 @@ class ExecutionService:
         self._clock = clock
         self._day_anchor: tuple[str, float] | None = None  # (上海日期, 当日起始实现盈亏)
         self.storage_error: str | None = None
+        self._recovered = False
+        self.last_recovery: dict | None = None
+        self.last_reconcile: dict | None = None
 
     # ---------- 存储 ----------
     @contextlib.contextmanager
@@ -105,7 +108,7 @@ class ExecutionService:
                     pass
 
     def connect_live(self, payload: dict) -> dict:
-        """显式切换到真实期货通道（CTP sidecar）。连接失败不切换、不回落到模拟。"""
+        """显式切换到真实期货通道（CTP sidecar）。连接失败不切换、不回落到模拟；连接后立即对账核实。"""
         from execution.ctp_gateway import CtpGateway
         base_url = str((payload or {}).get("base_url") or "http://127.0.0.1:8765")
         gateway = CtpGateway(base_url=base_url)
@@ -118,7 +121,12 @@ class ExecutionService:
         self.use_gateway(gateway)
         self._with_db(lambda c: self._event(c, "CONNECT", "critical", f"已切换到 CTP 真实通道（{base_url}），后续委托将发送到期货通道",
                                             detail={"base_url": base_url}), required=False)
-        return {"status": self.status()}
+        reconcile = None
+        try:
+            reconcile = self.reconcile(trigger="connect")
+        except ExecutionError as exc:
+            reconcile = {"ok": False, "error": str(exc)}
+        return {"status": self.status(), "reconcile": reconcile}
 
     def use_simulation(self) -> dict:
         was_live = self._gateway is not self._simulation
@@ -209,6 +217,7 @@ class ExecutionService:
     def place_order(self, payload: dict) -> dict:
         request = _parse_request(payload)
         with self._lock:
+            self._ensure_recovered()
             gateway = self._gateway
             status = self.status()
             if isinstance(payload, dict) and payload.get("client_order_id"):
@@ -340,6 +349,7 @@ class ExecutionService:
 
     def snapshot(self) -> dict:
         with self._lock:
+            self._ensure_recovered()
             gateway = self._gateway
             account = gateway.account()
             positions = [item.to_dict() for item in gateway.positions()]
@@ -367,6 +377,142 @@ class ExecutionService:
                     "limits_revision": limits["revision"], "limits_defaults": limits["defaults"],
                 },
             }
+
+    # ---------- 重启恢复 / 对账核实 ----------
+    def _ensure_recovered(self) -> None:
+        """首次使用时按档案重建模拟盘状态（OPS-04）：先恢复持久状态，再决定是否允许新增。"""
+        if self._recovered:
+            return
+        self._recovered = True
+        if self._gateway is not self._simulation or not hasattr(self._simulation, "restore_state"):
+            return
+
+        def load(connection):
+            return (repo.list_fills_by_gateway(connection, self._simulation.name),
+                    repo.list_orders_by_status(connection, gateway=self._simulation.name, statuses=OPEN_STATUSES))
+
+        loaded = self._with_db(load, required=False)
+        if loaded is None:
+            self.last_recovery = {"ok": False, "error": self.storage_error}
+            return
+        fills, open_orders = loaded
+        if not fills and not open_orders:
+            self.last_recovery = {"ok": True, "restored": False}
+            return
+        summary = self._simulation.restore_state(fills=fills, open_orders=open_orders)
+        self._day_anchor = None
+        self.last_recovery = {"ok": True, "restored": True, **summary, "at": self._clock()}
+        self._with_db(lambda c: self._event(
+            c, "RECOVERED", "info",
+            f"模拟盘已按档案恢复：重放成交 {summary['fills']} 笔，持仓 {summary['positions']} 个合约，"
+            f"恢复挂单 {summary['open_orders']} 笔；挂单需重新设置标记价后才会撮合", detail=summary), required=False)
+
+    def reconcile(self, *, trigger: str = "manual") -> dict:
+        """对账核实（ACC-04 / ORD-03）：用通道当前状态核对档案中的未完成与结果未知委托、识别本系统未记录的委托，
+        并比较由档案成交推导的持仓与通道持仓。存在仍无法核实的委托时自动暂停新增（RISK-04），不自动抹平差异。"""
+        with self._lock:
+            self._ensure_recovered()
+            gateway = self._gateway
+            now = self._clock()
+            try:
+                gateway_orders = {item.order_id: item for item in gateway.list_orders()}
+                gateway_positions = {item.symbol: item for item in gateway.positions()}
+                gateway_fills = [item.to_dict() for item in gateway.fills()]
+            except ExecutionError as exc:
+                raise ExecutionError("RECONCILE_UNAVAILABLE", f"无法读取通道状态，对账未完成：{exc}") from exc
+            today_start, _ = _date_bounds(datetime.fromtimestamp(now, SHANGHAI).strftime("%Y-%m-%d"))
+
+            def run(connection):
+                resolved, unverified, external, stale = [], [], [], []
+                for fill in gateway_fills:
+                    repo.insert_fill(connection, fill, gateway=gateway.name)
+                pending = repo.list_orders_by_status(connection, gateway=gateway.name,
+                                                     statuses=(*OPEN_STATUSES, "UNKNOWN"))
+                for record in pending:
+                    match = gateway_orders.get(record["order_id"])
+                    if match is None and record.get("client_order_id"):
+                        match = next((o for o in gateway_orders.values()
+                                      if o.client_order_id and o.client_order_id == record["client_order_id"]), None)
+                    if match is not None:
+                        data = match.to_dict()
+                        if record["status"] != data["status"] or record["filled_volume"] != data["filled_volume"]:
+                            data["client_order_id"] = record.get("client_order_id") or data.get("client_order_id")
+                            data["note"] = record.get("note") or data.get("note") or ""
+                            data["created_at"] = record["created_at"]
+                            if match.order_id != record["order_id"]:
+                                repo.rekey_order(connection, record["order_id"], match.order_id)
+                            repo.upsert_order(connection, data)
+                            resolved.append({"order_id": match.order_id, "from": record["status"], "to": data["status"],
+                                             "symbol": record["symbol"]})
+                            if record["status"] == "UNKNOWN":
+                                self._event(connection, "ORDER_RESOLVED", "info",
+                                            f"结果未知的委托 {match.order_id} 已核实为 {STATUS_LABELS.get(data['status'], data['status'])}",
+                                            order_id=match.order_id)
+                        continue
+                    if record["status"] == "UNKNOWN":
+                        unverified.append({"order_id": record["order_id"], "symbol": record["symbol"],
+                                           "status": record["status"], "created_at": record["created_at"]})
+                    elif gateway.name != "simulation" and record["created_at"] >= today_start:
+                        # 当日已报委托柜台却没有：按结果未知处理，等待人工核实
+                        data = dict(record)
+                        data["status"] = "UNKNOWN"
+                        data["reject_reason"] = "对账时柜台没有该委托"
+                        data["updated_at"] = now
+                        repo.upsert_order(connection, {key: data[key] for key in repo.ORDER_COLUMNS if key in data})
+                        self._event(connection, "ORDER_UNKNOWN", "critical",
+                                    f"对账发现委托 {record['order_id']} 在柜台不存在，已标记为结果未知",
+                                    order_id=record["order_id"])
+                        unverified.append({"order_id": record["order_id"], "symbol": record["symbol"],
+                                           "status": "UNKNOWN", "created_at": record["created_at"]})
+                    elif gateway.name != "simulation":
+                        stale.append({"order_id": record["order_id"], "symbol": record["symbol"], "status": record["status"]})
+                for order_id, item in gateway_orders.items():
+                    if repo.get_order(connection, order_id) is None:
+                        data = item.to_dict()
+                        data["note"] = "对账同步：本系统未记录的委托（可能来自其他终端）"
+                        repo.upsert_order(connection, data)
+                        external.append({"order_id": order_id, "symbol": item.symbol, "status": item.status,
+                                         "volume": item.volume})
+                        self._event(connection, "EXTERNAL_ORDER", "warning",
+                                    f"对账发现本系统未记录的委托 {order_id}（{item.symbol} {item.volume} 手），已登记但不归属任何策略",
+                                    order_id=order_id)
+                derived: dict[str, dict] = {}
+                for fill in repo.list_fills_by_gateway(connection, gateway.name):
+                    row = derived.setdefault(fill["symbol"], {"long": 0, "short": 0})
+                    sign = 1 if fill["offset"] == "OPEN" else -1
+                    side = "long" if (fill["direction"] == "LONG") == (fill["offset"] == "OPEN") else "short"
+                    row[side] += sign * int(fill["volume"])
+                differences = []
+                for symbol in sorted(set(derived) | set(gateway_positions)):
+                    expect = derived.get(symbol, {"long": 0, "short": 0})
+                    actual = gateway_positions.get(symbol)
+                    actual_long = actual.long_volume if actual else 0
+                    actual_short = actual.short_volume if actual else 0
+                    if expect["long"] != actual_long or expect["short"] != actual_short:
+                        differences.append({"symbol": symbol, "archive_long": expect["long"], "archive_short": expect["short"],
+                                            "gateway_long": actual_long, "gateway_short": actual_short})
+                return resolved, unverified, external, stale, differences
+
+            resolved, unverified, external, stale, differences = self._with_db(run, required=True)
+            result = {
+                "ok": not unverified, "trigger": trigger, "gateway": gateway.name, "checked_at": now,
+                "resolved": resolved, "unverified": unverified, "external": external, "stale_open_orders": stale,
+                "position_differences": differences,
+            }
+            halted = self.halt_state()
+            auto_halted = False
+            if unverified and not halted["halted"]:
+                reason = f"对账发现 {len(unverified)} 笔结果未知的委托，待人工核实后恢复"
+                self.set_halt({"halted": True, "reason": reason})
+                auto_halted = True
+            result["auto_halted"] = auto_halted
+            severity = "critical" if unverified else ("warning" if external or differences else "info")
+            summary = (f"对账完成（{trigger}）：核实 {len(resolved)} 笔，未核实 {len(unverified)} 笔，"
+                       f"外部委托 {len(external)} 笔，持仓差异 {len(differences)} 个合约")
+            self._with_db(lambda c: self._event(c, "RECONCILE", severity, summary, detail=result), required=False)
+            result["summary"] = summary
+            self.last_reconcile = result
+            return result
 
     # ---------- 档案 / 事件 / 追溯 ----------
     def orders(self, query: dict) -> dict:
@@ -419,7 +565,8 @@ class ExecutionService:
             }
 
         counts = self._with_db(load, required=False) or {}
-        return {"status": self.status(), "counts": counts, "storage_error": self.storage_error}
+        return {"status": self.status(), "counts": counts, "storage_error": self.storage_error,
+                "last_recovery": self.last_recovery, "last_reconcile": self.last_reconcile}
 
     # ---------- 日报 ----------
     def daily_report(self, query: dict) -> dict:
