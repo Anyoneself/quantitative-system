@@ -8,7 +8,7 @@
       content="QuantLab 提供账户总览、股票买入候选和持仓卖出建议。"
     />
     <title>QuantLab · 量化投资工作台</title>
-    <link rel="stylesheet" href="/styles.css?v=20261031-ops3" />
+    <link rel="stylesheet" href="/styles.css?v=20261031-ops4" />
   </head>
   <body>
     <div class="app-shell">
@@ -880,6 +880,8 @@
                   <div class="trade-fill-actions">
                     <button id="futures-halt" class="secondary-button" type="button">暂停新增委托</button>
                     <button id="futures-resume" class="secondary-button hidden" type="button">恢复新增委托</button>
+                    <button id="futures-cancel-all" class="secondary-button" type="button">撤销全部挂单</button>
+                    <button id="futures-flatten" class="secondary-button" type="button">全部平仓计划</button>
                     <button id="futures-reconcile" class="secondary-button" type="button">对账核实</button>
                     <button id="futures-limits-toggle" class="text-button" type="button" aria-expanded="false" aria-controls="futures-limits-form">编辑限额</button>
                   </div>
@@ -898,6 +900,7 @@
                 <form id="futures-limits-form" class="futures-limits hidden">
                   <label><span>单笔最大手数</span><input id="limit-max-order-volume" type="number" min="1" max="100000" step="1" required /></label>
                   <label><span>单合约单边持仓上限（手）</span><input id="limit-max-position-volume" type="number" min="1" max="100000" step="1" required /></label>
+                  <label><span>账户总持仓上限（手，全部合约合计）</span><input id="limit-max-total-volume" type="number" min="1" max="100000" step="1" required /></label>
                   <label><span>占用保证金上限</span><input id="limit-max-total-margin" type="number" min="1" step="0.01" required /></label>
                   <label><span>当日亏损停机线</span><input id="limit-daily-loss" type="number" min="1" step="0.01" required /></label>
                   <label><span>每分钟最多委托数</span><input id="limit-rate" type="number" min="1" max="100000" step="1" required /></label>
@@ -922,7 +925,8 @@
                     <button id="futures-short" type="button" role="tab" aria-selected="false" aria-controls="futures-form" tabindex="-1" data-futures-direction="SHORT">卖出（做空 / 平多）</button>
                   </div>
                   <form id="futures-form" role="tabpanel" aria-labelledby="futures-long">
-                    <label><span>合约代码</span><input id="futures-symbol" maxlength="32" placeholder="模拟：rb2601；CTP：SHFE.rb2601" required /></label>
+                    <label><span>合约代码</span><div class="futures-symbol-row"><input id="futures-symbol" maxlength="32" placeholder="模拟：rb2601；CTP：SHFE.rb2601" required /><button id="futures-quote" class="secondary-button" type="button">读取行情</button></div></label>
+                    <p id="futures-quote-line" class="client-boundary"></p>
                     <div class="trade-numbers">
                       <label><span>开平</span><select id="futures-offset"><option value="OPEN">开仓</option><option value="CLOSE">平仓</option></select></label>
                       <label><span>手数</span><input id="futures-volume" type="number" min="1" max="10000" step="1" inputmode="numeric" required /></label>
@@ -982,6 +986,7 @@
                   <div><h2>策略与预算</h2><p class="client-boundary">登记名称、负责人、交易范围、保证金预算与单合约持仓上限，每次修改生成新版本；只有「启用」的策略可归属委托，预算在下单事务内原子预占。未归属策略的委托计为手工委托，对账登记的柜台委托计为外部委托。</p></div>
                   <button id="futures-strategy-new" class="secondary-button" type="button">新建策略</button>
                 </div>
+                <p id="futures-budget-summary" class="client-boundary" role="status"></p>
                 <form id="futures-strategy-form" class="futures-limits hidden">
                   <input type="hidden" id="strategy-id" />
                   <label><span>名称</span><input id="strategy-name" maxlength="60" required /></label>
@@ -1722,7 +1727,7 @@
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
     <script src="/app.js?v=20261030-fill"></script>
     <script src="/insight.js?v=20261030-insight"></script>
-    <script src="/sidebar.js?v=20261031-ops2"></script>
+    <script src="/sidebar.js?v=20261031-ops3"></script>
     <script src="/client.js"></script>
     <script src="/trade.js"></script>
     <script src="/futures.js"></script>

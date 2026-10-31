@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from execution.gateway import ExecutionError, ExecutionGateway
@@ -52,6 +53,13 @@ class CtpGateway(ExecutionGateway):
         except (urllib.error.URLError, OSError, TimeoutError) as exc:
             raise ExecutionError("CTP_GATEWAY_UNREACHABLE",
                                  "期货网关 sidecar 未运行或不可达；请先用 scripts/ctp_setup.sh 建环境并启动 scripts/ctp_gateway.py。") from exc
+
+    def quote(self, symbol: str) -> dict:
+        """sidecar 的 /quote：最新价、买一卖一、涨跌停与行情时间，供参考价与前端展示。"""
+        data = self._call("GET", f"/quote?symbol={urllib.parse.quote(symbol)}").get("quote") or {}
+        return {"last_price": data.get("last_price"), "bid": data.get("bid"), "ask": data.get("ask"),
+                "upper_limit": data.get("upper_limit"), "lower_limit": data.get("lower_limit"),
+                "datetime": data.get("datetime"), "volume": data.get("volume")}
 
     def health(self) -> dict:
         """sidecar 的 /health 原样返回（ready / error / mode），供运行健康面板展示。"""

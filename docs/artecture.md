@@ -108,7 +108,7 @@ execution/service.py.place_order
   |-- 读取账户 / 持仓 / 标记价 / 通道状态 / 暂停状态 / 近 1 分钟委托数
   |-- execution/risk.py.evaluate_order（RISK-01/03/05，逐项留痕 RISK-06）
   |     暂停新增（平仓放行）· 通道已连接 · 白名单 · 单笔手数 · 单合约持仓 / 可平手数
-  |     保证金（估算 ≤ 可用且占用后 ≤ 上限）· 当日亏损停机线 · 委托频率 · 真实通道只限价
+  |     账户总持仓手数（全部合约合计，集中度）· 保证金（估算 ≤ 可用且占用后 ≤ 上限）· 当日亏损停机线 · 委托频率 · 真实通道只限价
   |-- 未通过 → execution_orders(REJECTED, risk_result) + execution_events(RISK_BLOCK) ，不发送
   |-- 策略归属 → 策略必须「启用」且合约在策略范围内；开仓在 BEGIN IMMEDIATE 事务内核对策略预算与策略单合约上限
   |            （已占用保证金 + 未完成开仓预占 + 本笔估算 ≤ 预算，RISK-02 原子预占）
@@ -132,6 +132,8 @@ GET/POST /api/execution/strategies[/<id>[/status]]  策略登记（名称 / 负�
                               草稿→启用→暂停→归档状态流转；委托以 strategy_id 归属，为空即手工委托（PORT-05）
 GET/POST /api/execution/holidays  交易所节假日日历，调度器据此跳过
 GET /api/execution/events?format=csv  事件档案 CSV 导出
+POST /api/execution/cancel-all  人工撤销当前通道全部未完成委托（RISK-05：暂停新增、撤单、减仓/平仓分别操作；平仓走“目标为零”的调仓计划）
+GET /api/execution/quote?symbol=  行情：真实通道经 sidecar /quote 取最新价/买卖一/涨跌停并作为保证金参考价；模拟返回标记价
 GET/POST /api/execution/alerts 告警推送设置（webhook、最低等级）；GET /alerts/summary 未确认事件计数（导航角标）
 GET /api/ops/health           api/ops.py：数据库、执行层、CTP sidecar、对账核实、交易时段调度、告警推送、数据库备份、存储容量、
                               榜单调度、研究进程、后台观察、市场环境、只读桥
@@ -142,7 +144,8 @@ GET /api/ops/scheduler · POST /api/ops/scheduler/run   execution/scheduler.py�
 
 调度器与榜单定时计算同一模式（守护线程、到点幂等、失败重试），日报归档到 `data/app/execution_reports/<date>.{md,json}`，
 备份到 `data/backups/`（默认保留 30 份，按数量清理，不碰主库）。告警推送只在用户填写 webhook 并启用后发送，
-5 分钟内同类同文去重，失败只记录不重试。日报含执行质量（成交率、成交等待、限价偏差）。
+5 分钟内同类同文去重，失败只记录不重试。日报含执行质量（成交率、成交等待、限价偏差）；查询历史日期时优先读取当日收盘后归档的 JSON（含当时的实现盈亏），没有归档再按档案重算。
+策略列表同时给出账户层汇总：启用策略预算合计、已占用/预占、账户可用与占用保证金、手工/外部占用，预算合计超过账户权益时标红提示。
 
 重启恢复（OPS-04）：模拟执行器首次使用时按档案重放成交重建持仓与实现盈亏、恢复未完成挂单（需重新设置标记价才撮合）；
 真实通道的状态以柜台为准，不从档案重建，只做对账。对账不自动抹平差异：外部委托只登记并告警，持仓差异只展示。

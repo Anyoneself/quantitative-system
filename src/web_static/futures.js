@@ -102,7 +102,7 @@ async function loadFuturesSnapshot() {
       futuresRequest("/strategies").catch(() => null),
     ]);
     if (version !== futuresRequestVersion) return;
-    if (strategies) renderFuturesStrategies(strategies.strategies || []);
+    if (strategies) renderFuturesStrategies(strategies.strategies || [], strategies.summary);
     renderFuturesSnapshot(payload);
   } catch (error) {
     if (version !== futuresRequestVersion) return;
@@ -451,6 +451,7 @@ async function loadFuturesLimits() {
   const limits = payload.risk.limits;
   document.querySelector("#limit-max-order-volume").value = limits.max_order_volume;
   document.querySelector("#limit-max-position-volume").value = limits.max_position_volume;
+  document.querySelector("#limit-max-total-volume").value = limits.max_total_volume;
   document.querySelector("#limit-max-total-margin").value = limits.max_total_margin;
   document.querySelector("#limit-daily-loss").value = limits.daily_loss_limit;
   document.querySelector("#limit-rate").value = limits.max_orders_per_minute;
@@ -636,6 +637,58 @@ function renderFuturesReconcile(result) {
   box.classList.remove("hidden");
 }
 
+document.querySelector("#futures-cancel-all").addEventListener("click", async () => {
+  const open = [...document.querySelectorAll("#futures-orders .futures-cancel")].filter((b) => b.dataset.terminal !== "true").length;
+  if (!open) {
+    setFuturesMessage("当前没有可撤销的挂单。", "");
+    return;
+  }
+  if (!window.confirm(`将撤销当前通道全部 ${open} 笔未完成委托${futuresStatus?.live ? "（真实通道）" : ""}。确定？`)) return;
+  await runFuturesAction(async () => {
+    const payload = await futuresRequest("/cancel-all", {});
+    setFuturesMessage(`已发出撤单 ${payload.succeeded}/${payload.requested} 笔${payload.requested > payload.succeeded ? "，失败的请到委托表逐笔处理" : ""}`,
+      payload.requested === payload.succeeded ? "ok" : "error");
+    showToast("撤销全部挂单已提交");
+  }, "撤销全部挂单失败");
+});
+
+document.querySelector("#futures-flatten").addEventListener("click", async () => {
+  const rows = [...document.querySelectorAll("#futures-positions tr")].map((row) => [...row.children].map((cell) => cell.textContent));
+  const held = rows.filter((cells) => cells.length === 5);
+  if (!held.length) {
+    setFuturesMessage("当前没有持仓，无需平仓。", "");
+    return;
+  }
+  document.querySelector("#futures-plan-targets").value = held.map((cells) => `${cells[0]} 0 0`).join("\n");
+  document.querySelector("#futures-plan-strategy").value = "";
+  setFuturesMessage("已按全部持仓生成“目标为零”的调仓计划草稿，核对预检结果后点“提交通过的步骤”；停牌或无标记价的合约可能无法成交。", "");
+  document.querySelector("#futures-plan-form").requestSubmit();
+});
+
+document.querySelector("#futures-quote").addEventListener("click", async () => {
+  const symbol = document.querySelector("#futures-symbol").value.trim();
+  if (!symbol) {
+    setFuturesError("请先填写合约代码。");
+    return;
+  }
+  const line = document.querySelector("#futures-quote-line");
+  line.textContent = "正在读取行情...";
+  try {
+    const payload = await futuresRequest(`/quote?symbol=${encodeURIComponent(symbol)}`);
+    const quote = payload.quote;
+    if (quote.last_price === null || quote.last_price === undefined) {
+      line.textContent = quote.note || `${symbol} 暂无行情`;
+      return;
+    }
+    line.textContent = quote.source === "ctp"
+      ? `${symbol} 最新 ${formatOptionalNumber(quote.last_price)} · 买一 ${formatOptionalNumber(quote.bid)} / 卖一 ${formatOptionalNumber(quote.ask)} · 涨停 ${formatOptionalNumber(quote.upper_limit)} / 跌停 ${formatOptionalNumber(quote.lower_limit)} · ${quote.datetime || ""}`
+      : `${symbol} 当前标记价 ${formatOptionalNumber(quote.last_price)}（模拟执行器无行情源）`;
+    if (!document.querySelector("#futures-price").value) document.querySelector("#futures-price").value = quote.last_price;
+  } catch (error) {
+    line.textContent = `读取行情失败：${error.message}`;
+  }
+});
+
 document.querySelector("#futures-reconcile").addEventListener("click", async () => {
   await runFuturesAction(async () => {
     const payload = await futuresRequest("/reconcile", {});
@@ -665,6 +718,7 @@ document.querySelector("#futures-limits-form").addEventListener("submit", async 
   const limits = {
     max_order_volume: Number(document.querySelector("#limit-max-order-volume").value),
     max_position_volume: Number(document.querySelector("#limit-max-position-volume").value),
+    max_total_volume: Number(document.querySelector("#limit-max-total-volume").value),
     max_total_margin: Number(document.querySelector("#limit-max-total-margin").value),
     daily_loss_limit: Number(document.querySelector("#limit-daily-loss").value),
     max_orders_per_minute: Number(document.querySelector("#limit-rate").value),
@@ -825,8 +879,23 @@ document.querySelector("#futures-plan-submit").addEventListener("click", async (
 // ---------- 策略与预算 ----------
 const FUTURES_STRATEGY_STATUS = { DRAFT: "草稿", ACTIVE: "启用", PAUSED: "暂停", ARCHIVED: "归档" };
 
-function renderFuturesStrategies(strategies) {
+function renderFuturesBudgetSummary(summary) {
+  const node = document.querySelector("#futures-budget-summary");
+  if (!summary) {
+    node.textContent = "";
+    return;
+  }
+  const available = summary.account_available === null ? "--" : formatOptionalNumber(summary.account_available, 0);
+  node.textContent = `启用策略 ${summary.active_count} 个，预算合计 ${formatOptionalNumber(summary.allocated_budget, 0)}，`
+    + `已占用/预占 ${formatOptionalNumber(summary.committed, 0)}；账户可用 ${available}，占用保证金 ${formatOptionalNumber(summary.account_margin, 0)}`
+    + `（其中手工/外部约 ${formatOptionalNumber(Math.max(summary.manual_margin || 0, 0), 0)}）`
+    + (summary.over_allocated ? "。预算合计超过账户权益，计划额度不代表实际可用资金。" : "。");
+  node.dataset.tone = summary.over_allocated ? "error" : "";
+}
+
+function renderFuturesStrategies(strategies, summary) {
   futuresStrategies = strategies;
+  renderFuturesBudgetSummary(summary);
   const body = document.querySelector("#futures-strategies");
   const selects = [document.querySelector("#futures-strategy"), document.querySelector("#futures-plan-strategy")];
   selects.forEach((select) => {

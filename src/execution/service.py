@@ -458,7 +458,19 @@ class ExecutionService:
                 items.append(record)
             return items
 
-        return {"strategies": self._with_db(load, required=True)}
+        items = self._with_db(load, required=True)
+        active = [item for item in items if item["status"] == "ACTIVE"]
+        account = self._safe(self._gateway.account)
+        allocated = sum(item["budget_margin"] for item in active)
+        used = sum(item["usage"]["margin_used"] + item["usage"]["margin_reserved"] for item in active)
+        summary = {
+            "active_count": len(active), "allocated_budget": allocated, "committed": used,
+            "account_available": account.available if account else None,
+            "account_margin": account.margin if account else None,
+            "manual_margin": (account.margin - sum(item["usage"]["margin_used"] for item in items)) if account else None,
+            "over_allocated": bool(account and allocated > account.available + account.margin),
+        }
+        return {"strategies": items, "summary": summary}
 
     def strategy_detail(self, strategy_id: str) -> dict:
         def load(connection):
@@ -695,6 +707,42 @@ class ExecutionService:
                                                     detail={"steps": [{k: v for k, v in s.items() if k != "risk"} for s in steps]}),
                               required=False)
             return {"plan": plan}
+
+    # ---------- 人工干预：撤销全部挂单（RISK-05） ----------
+    def cancel_all(self) -> dict:
+        with self._lock:
+            self._ensure_recovered()
+            gateway = self._gateway
+            open_orders = [item for item in gateway.list_orders() if item.status in ("SUBMITTED", "PARTIAL", "PENDING")]
+            results = []
+            for item in open_orders:
+                try:
+                    order = gateway.cancel_order(item.order_id)
+                    results.append({"order_id": item.order_id, "symbol": item.symbol, "ok": True, "status": order.status})
+                    self._with_db(lambda c, o=order: repo.upsert_order(c, o.to_dict()), required=False)
+                except ExecutionError as exc:
+                    results.append({"order_id": item.order_id, "symbol": item.symbol, "ok": False, "error": str(exc)})
+            succeeded = sum(1 for item in results if item["ok"])
+            self._with_db(lambda c: self._event(
+                c, "CANCEL_ALL", "warning" if open_orders else "info",
+                f"人工撤销全部挂单：共 {len(open_orders)} 笔，已发出撤单 {succeeded} 笔，失败 {len(open_orders) - succeeded} 笔",
+                detail={"results": results}), required=False)
+            return {"requested": len(open_orders), "succeeded": succeeded, "results": results}
+
+    # ---------- 行情读取（真实通道经 sidecar，模拟返回标记价） ----------
+    def quote(self, symbol: str) -> dict:
+        if not isinstance(symbol, str) or not symbol.strip():
+            raise ExecutionError("BAD_SYMBOL", "缺少合约。")
+        symbol = symbol.strip()
+        gateway = self._gateway
+        if hasattr(gateway, "quote"):
+            data = gateway.quote(symbol)
+            if data.get("last_price") is not None:
+                self._marks[symbol] = float(data["last_price"])  # 真实行情同时作为保证金估算参考价
+            return {"quote": {**data, "symbol": symbol, "source": "ctp"}}
+        mark = self._marks.get(symbol)
+        return {"quote": {"symbol": symbol, "last_price": mark, "source": "mark",
+                          "note": "模拟执行器没有行情源，返回当前标记价；可在下方更新标记价"}}
 
     # ---------- 快照 / 同步 ----------
     def _sync_gateway_state(self) -> dict:
@@ -957,6 +1005,12 @@ class ExecutionService:
         date_text = _query_str(query, "date") or datetime.fromtimestamp(self._clock(), SHANGHAI).strftime("%Y-%m-%d")
         since, until = _date_bounds(date_text)
         today = datetime.fromtimestamp(self._clock(), SHANGHAI).strftime("%Y-%m-%d")
+        if date_text != today:
+            archived = _load_archived_report(date_text)
+            if archived is not None:
+                archived["archived"] = True
+                archived.setdefault("markdown", _report_markdown(archived))
+                return {"report": archived}
 
         def load(connection):
             return (repo.list_orders(connection, limit=500, since=since, until=until),
@@ -1077,6 +1131,20 @@ def _target_volume(value) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or int(value) != value or not 0 <= value <= 100000:
         raise ExecutionError("BAD_REQUEST", "目标手数必须是 0 到 100000 的整数。")
     return int(value)
+
+
+def _load_archived_report(date_text: str) -> dict | None:
+    """收盘后调度器归档的日报（含当日实现盈亏）；没有归档时回退为按档案重新统计。"""
+    import os
+    from pathlib import Path
+    root = Path(os.getenv("EXECUTION_REPORT_DIR") or "data/app/execution_reports")
+    path = root / f"{date_text}.json"
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
 
 
 def _query_str(query: dict, key: str) -> str:

@@ -3369,3 +3369,9 @@ body.sidebar-collapsed .data-source-note { justify-content: center; padding: 10p
 #ops-holidays-status:empty { display: none; }
 #futures-form select { width: 100%; min-width: 0; height: 42px; border: 1px solid var(--line); border-radius: 5px; background: #fff; color: var(--text); padding: 0 12px; }
 #futures-view .trade-holdings table { min-width: 720px; }
+
+/* ---------- 读取行情 / 预算汇总 ---------- */
+.futures-symbol-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+.futures-symbol-row .secondary-button { min-height: 42px; white-space: nowrap; }
+#futures-quote-line:empty, #futures-budget-summary:empty { display: none; }
+#futures-budget-summary[data-tone="error"] { color: var(--up); }

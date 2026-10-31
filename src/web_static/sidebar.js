@@ -33,9 +33,6 @@ function setupSidebar() {
       navigateTo(target);
     });
   });
-  document.querySelectorAll("#overview-view-tabs [data-view]").forEach((tab) => {
-    tab.addEventListener("click", () => setOverviewView(tab.dataset.view));
-  });
   document.querySelector("#nav-regime").addEventListener("click", () => {
     setOverviewView("market");
     navigateTo("overview");
@@ -136,11 +133,6 @@ function setOverviewView(view) {
   overviewView = known.includes(view) ? view : "account";
   document.querySelectorAll("#overview-page .overview-view").forEach((node) => {
     node.classList.toggle("hidden", node.dataset.view !== overviewView);
-  });
-  document.querySelectorAll("#overview-view-tabs [data-view]").forEach((tab) => {
-    const active = tab.dataset.view === overviewView;
-    tab.classList.toggle("active", active);
-    tab.setAttribute("aria-selected", String(active));
   });
   syncSidebar("overview", null);
   if (overviewView === "market") {

@@ -13,6 +13,7 @@ from execution.models import Account, OrderRequest, Position
 DEFAULT_LIMITS: dict = {
     "max_order_volume": 10,          # 单笔最大手数
     "max_position_volume": 50,       # 单合约单边最大持仓手数
+    "max_total_volume": 200,         # 账户所有合约多空合计最大持仓手数（集中度 / 总敞口）
     "max_total_margin": 100000.0,    # 占用保证金上限（含本笔估算）
     "daily_loss_limit": 5000.0,      # 当日实现亏损达到该值后停止新增开仓
     "max_orders_per_minute": 10,     # 每分钟最多提交的委托数（不含被风控拒绝的）
@@ -29,7 +30,7 @@ def validate_limits(payload: dict) -> dict:
     if unknown:
         raise ExecutionError("BAD_REQUEST", f"未知的限额字段：{', '.join(sorted(unknown))}。")
     limits = dict(DEFAULT_LIMITS)
-    for key in ("max_order_volume", "max_position_volume", "max_orders_per_minute"):
+    for key in ("max_order_volume", "max_position_volume", "max_total_volume", "max_orders_per_minute"):
         if key in payload:
             value = payload[key]
             if isinstance(value, bool) or not isinstance(value, (int, float)) or int(value) != value or not 1 <= value <= 100000:
@@ -138,6 +139,10 @@ def evaluate_order(request: OrderRequest, *, limits: dict, limits_revision: int,
         after = same_side + request.volume
         checks.append(RiskCheck("POSITION_VOLUME", "单合约持仓", after <= max_position,
                                 f"开仓后 {after} 手 / 上限 {max_position} 手"))
+        max_total = int(limits.get("max_total_volume", DEFAULT_LIMITS["max_total_volume"]))
+        total_after = sum(item.long_volume + item.short_volume for item in positions) + request.volume
+        checks.append(RiskCheck("TOTAL_VOLUME", "账户总持仓", total_after <= max_total,
+                                f"开仓后全部合约合计 {total_after} 手 / 上限 {max_total} 手"))
     else:
         checks.append(RiskCheck("CLOSABLE", "可平手数", opposite >= request.volume,
                                 f"可平 {opposite} 手，申请平 {request.volume} 手"))

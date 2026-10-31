@@ -491,7 +491,7 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
                 try:
                     payload = self._read_json()
                 except json.JSONDecodeError:
-                    if parts[:1] in (["connect"], ["disconnect"], ["reconcile"]) or (len(parts) == 3 and parts[2] == "ack"):
+                    if parts[:1] in (["connect"], ["disconnect"], ["reconcile"], ["cancel-all"]) or (len(parts) == 3 and parts[2] == "ack"):
                         payload = {}
                     else:
                         raise
@@ -802,6 +802,8 @@ def _execution_query(service, parts: list[str], query: dict):
         return service.strategy_detail(parts[1])
     if parts == ["holidays"]:
         return service.holidays()
+    if parts == ["quote"]:
+        return service.quote((query.get("symbol") or [""])[0])
     return None
 
 
@@ -876,6 +878,10 @@ def _execution_mutation(service, parts: list[str], payload: dict):
         return service.set_strategy_status(parts[1], payload)
     if parts == ["holidays"]:
         return service.save_holidays(payload)
+    if parts == ["cancel-all"]:
+        if payload:
+            raise ExecutionError("BAD_REQUEST", "撤销全部挂单不接受参数。")
+        return service.cancel_all()
     if len(parts) == 3 and parts[0] == "events" and parts[2] == "ack":
         return service.acknowledge_event(parts[1])
     return None
