@@ -8,7 +8,7 @@
       content="QuantLab 提供账户总览、股票买入候选和持仓卖出建议。"
     />
     <title>QuantLab · 量化投资工作台</title>
-    <link rel="stylesheet" href="/styles.css?v=20261030-daily" />
+    <link rel="stylesheet" href="/styles.css?v=20261030-fill" />
   </head>
   <body>
     <div class="app-shell">
@@ -770,7 +770,18 @@
                   <p id="trade-draft-time" class="client-boundary"></p>
                 </div>
                 <button id="trade-client-open" type="button" class="secondary-button" disabled>打开同花顺继续</button>
-                <p class="client-boundary">自动填写未验证。请在客户端手动填写并确认提交；账户编号、实时价格、涨跌停、交易时段及账户权限均以客户端为准。资金核对不冻结额度，未接入委托或成交回报。</p>
+                <div class="trade-fill" id="trade-fill" aria-label="自动填单">
+                  <h3>自动填单 · 人工确认</h3>
+                  <div class="trade-fill-actions">
+                    <button id="trade-probe" type="button" class="secondary-button" disabled>探测交易页控件</button>
+                    <button id="trade-fill-button" type="button" class="primary-button" disabled>填入同花顺（不提交）</button>
+                  </div>
+                  <label class="client-auto trade-press-submit"><input id="trade-press-submit" type="checkbox" /> 填好后由系统点击买入/卖出按钮，我在同花顺的确认弹窗里确认（客户端须保留确认弹窗）</label>
+                  <p id="trade-fill-status" class="client-boundary" role="status">探测会导出当前交易页的输入框和按钮，不读取密码框；填单只写入代码、限价、数量三项并逐项回读核对。</p>
+                  <div id="trade-probe-result" class="trade-probe-result hidden"></div>
+                  <div id="trade-fill-result" class="trade-fill-result hidden"></div>
+                </div>
+                <p class="client-boundary">账户编号、实时价格、涨跌停、交易时段及账户权限均以客户端为准。资金核对不冻结额度，未接入委托或成交回报；系统永远不点击确认按钮。</p>
               </section>
             </div>
             <section class="trade-holdings" aria-label="可卖持仓">
@@ -1455,9 +1466,9 @@
     </div>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
-    <script src="/app.js?v=20261030-daily"></script>
+    <script src="/app.js?v=20261030-fill"></script>
     <script src="/insight.js?v=20261030-insight"></script>
-    <script src="/sidebar.js?v=20261030-daily"></script>
+    <script src="/sidebar.js?v=20261030-fill"></script>
     <script src="/client.js"></script>
     <script src="/trade.js"></script>
     <script src="/automation.js"></script>

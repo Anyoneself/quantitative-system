@@ -307,6 +307,14 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
                 if action == "prepare-trade":
                     self._send_json({"ok": True, **bridge.prepare_trade(payload)})
                     return
+                if action == "trade-form-probe":
+                    if payload:
+                        raise ValueError("交易页探测不接受参数。")
+                    self._send_json({"ok": True, **bridge.probe_trade_form()})
+                    return
+                if action == "fill-trade":
+                    self._send_json({"ok": True, **bridge.fill_trade(payload)})
+                    return
                 if action == "automation-save":
                     self._send_json({"ok": True, "connection": bridge.configure_automation(payload)})
                     return
@@ -321,7 +329,7 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
                 INDUSTRIES.refresh(MARKET_SCANNER.refresh_industries)
             self._send_json({"ok": True, "connection": state})
         except BridgeError as exc:
-            response = {"ok": False, "error": str(exc), "code": exc.code}
+            response = {"ok": False, "error": str(exc), "code": exc.code, **getattr(exc, "extra", {})}
             if exc.code != "BUSY":
                 response["connection"] = bridge.status()
             self._send_json(response, status=409 if exc.code in (

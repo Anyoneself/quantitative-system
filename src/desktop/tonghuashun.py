@@ -26,11 +26,18 @@ MESSAGES = {
     "INCOMPLETE_SNAPSHOT": "资金或持仓读取不完整，请保持交易持仓页可见后重试。",
     "WATCHLIST_PAGE_REQUIRED": "请在同花顺打开自选股的“分组设置”，选中要同步的分组后重试。",
     "INCOMPLETE_WATCHLIST": "自选分组、成员或总数无法核对，未更新自选股快照。",
+    "TRADE_FORM_UNRECOGNIZED": "未能在同花顺当前页面唯一识别证券代码、价格和数量输入框，请打开买入或卖出页后重新探测。",
+    "TRADE_FIELD_NOT_WRITABLE": "交易页输入框不接受辅助功能写入或回读不一致，未填写委托；请在客户端手动填写。",
+    "TRADE_DIALOG_OPEN": "客户端有弹窗未处理，请先在同花顺中处理后再填单。",
+    "TRADE_SUBMIT_AMBIGUOUS": "已填写委托但未能唯一识别买入/卖出按钮，请在客户端手动点击并确认。",
+    "TRADE_FIELD_CHANGED": "按下前回读发现客户端改写了委托字段，已停止，未点击买入/卖出。",
+    "TRADE_FILL_FAILED": "自动填单助手执行失败，未提交任何委托；请在客户端核对表单。",
 }
 
 
 class BridgeError(ValueError):
-    def __init__(self, code: str, message: str | None = None):
+    def __init__(self, code: str, message: str | None = None, extra: dict | None = None):
+        self.extra = extra or {}
         self.code = code
         super().__init__(message or MESSAGES.get(code, "本机连接暂不可用。"))
 
@@ -372,6 +379,7 @@ class TonghuashunBridge:
                                 "MULTIPLE_CLIENTS", "CLIENT_LOCATION_REQUIRED"),
                              "read_account": state["code"] == "READY_TO_READ",
                              "live_trading": False, "oauth_callback": False,
+                             "fill_order": state["code"] == "READY_TO_READ" and hasattr(self.client, "fill_order"),
                              "watchlist_sync": state["code"] == "READY_TO_READ", "market_feed": False},
             "request_token": self.token,
             "automation": self.automation.status(client_ready=state["code"] == "READY_TO_READ",
@@ -389,6 +397,42 @@ class TonghuashunBridge:
         if state["stale"]:
             raise BridgeError("READ_FAILED")
         return {"connection": state, "draft": build_trade_draft(ticket, state["snapshot"], self.clock())}
+
+    def probe_trade_form(self):
+        if not hasattr(self.client, "probe_trade_form"):
+            raise BridgeError("ACTION_UNAVAILABLE", "当前客户端连接不支持交易页探测。")
+        if not self.lock.acquire(blocking=False):
+            raise BridgeError("BUSY", "客户端操作进行中，请稍后重试。")
+        try:
+            state = self._state()
+            if state["code"] != "READY_TO_READ":
+                raise BridgeError(state["code"])
+            return {"connection": self._response(state), "probe": self.client.probe_trade_form(),
+                    "probed_at": self.clock().isoformat()}
+        finally:
+            self.lock.release()
+
+    def fill_trade(self, payload):
+        """把核对通过的委托写入同花顺交易页；不提交委托，确认动作留给用户。"""
+        from desktop.trading import TradeInputError, build_trade_draft, validate_trade_input
+        if not hasattr(self.client, "fill_order"):
+            raise BridgeError("ACTION_UNAVAILABLE", "当前客户端连接不支持自动填单。")
+        if not isinstance(payload, dict) or "press_submit" not in payload or type(payload["press_submit"]) is not bool:
+            raise TradeInputError("填单请求须明确是否由系统点击买入/卖出按钮。")
+        ticket = validate_trade_input({key: value for key, value in payload.items() if key != "press_submit"})
+        state = self.perform("sync")
+        if state["stale"]:
+            raise BridgeError("READ_FAILED")
+        draft = build_trade_draft(ticket, state["snapshot"], self.clock())
+        if not self.lock.acquire(blocking=False):
+            raise BridgeError("BUSY", "客户端操作进行中，请稍后重试。")
+        try:
+            result = self.client.fill_order({**ticket, "press_submit": payload["press_submit"]})
+        finally:
+            self.lock.release()
+        return {"connection": self._response(self._state()), "draft": draft,
+                "fill": {**result, "submitted": False, "confirmation_required": True,
+                         "filled_at": self.clock().isoformat()}}
 
     def configure_automation(self, payload):
         if not self.lock.acquire(blocking=False):
@@ -414,7 +458,7 @@ class TonghuashunBridge:
     def perform(self, action):
         if action not in {"launch", "sync", "sync-watchlist", "permission", "clear",
                           "history-enable", "history-disable"}:
-            raise BridgeError("ACTION_UNAVAILABLE", "只读连接不支持下单、撤单、回调或其他客户端操作。")
+            raise BridgeError("ACTION_UNAVAILABLE", "该连接不支持下单、撤单、回调或其他客户端操作；自动填单请使用 fill-trade。")
         if not self.lock.acquire(blocking=False):
             raise BridgeError("BUSY", "客户端操作进行中，请稍后重试。")
         try:

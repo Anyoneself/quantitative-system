@@ -16,14 +16,15 @@ MAX_NODES = 8000
 
 
 class MacClient:
-    def _helper(self, action, pid=None):
+    def _helper(self, action, pid=None, payload=None):
         from desktop.tonghuashun import BridgeError
         args = [sys.executable, str(Path(__file__).resolve()), action]
         if pid is not None:
             args.append(str(pid))
+        timeouts = {"snapshot": 12, "watchlist": 12, "trade-form": 15, "fill-order": 25}
         try:
-            result = subprocess.run(args, capture_output=True,
-                                    timeout=12 if action in ("snapshot", "watchlist") else 3, check=True)
+            result = subprocess.run(args, capture_output=True, timeout=timeouts.get(action, 3), check=True,
+                                    input=json.dumps(payload).encode() if payload is not None else None)
             if len(result.stdout) > 2_000_000:
                 raise ValueError("oversized")
             data = json.loads(result.stdout)
@@ -98,6 +99,37 @@ class MacClient:
         if len(pids) != 1:
             raise BridgeError("MULTIPLE_CLIENTS" if pids else "NOT_RUNNING")
         return self._helper("watchlist", pids[0])["tree"]
+
+    def _single_pid(self):
+        from desktop.tonghuashun import BridgeError
+        pids = client_pids()
+        if len(pids) != 1:
+            raise BridgeError("MULTIPLE_CLIENTS" if pids else "NOT_RUNNING")
+        return pids[0]
+
+    def probe_trade_form(self):
+        """导出交易页可见控件（不含密码框内容），用于判断自动填单是否可行。"""
+        return self._helper("trade-form", self._single_pid())["probe"]
+
+    def fill_order(self, ticket):
+        """把已核对的委托写入交易页；默认不按买入/卖出按钮，永远不按确认按钮。"""
+        from desktop.tonghuashun import BridgeError
+        data = self._helper_raw("fill-order", self._single_pid(), ticket)
+        if data.get("error"):
+            raise BridgeError(data["error"], extra={key: value for key, value in data.items() if key != "error"})
+        return data
+
+    def _helper_raw(self, action, pid, payload):
+        from desktop.tonghuashun import BridgeError
+        args = [sys.executable, str(Path(__file__).resolve()), action, str(pid)]
+        try:
+            result = subprocess.run(args, capture_output=True, timeout=25, check=True,
+                                    input=json.dumps(payload).encode())
+            if len(result.stdout) > 2_000_000:
+                raise ValueError("oversized")
+            return json.loads(result.stdout)
+        except (subprocess.SubprocessError, OSError, ValueError):
+            raise BridgeError("TRADE_FILL_FAILED") from None
 
 
 def client_pids():
@@ -280,15 +312,24 @@ class AccessibilityReader:
 
 
 def main():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     try:
-        reader = AccessibilityReader()
         action = sys.argv[1]
-        if action in ("trust", "permission"):
-            result = {"trusted": reader.trusted(prompt=action == "permission")}
-        elif action in ("snapshot", "watchlist"):
-            result = reader.snapshot(int(sys.argv[2]), watchlist=action == "watchlist")
+        if action in ("trade-form", "fill-order"):
+            from desktop.trade_form import fill_order, probe
+            if action == "trade-form":
+                result = probe(int(sys.argv[2]))
+            else:
+                ticket = json.loads(sys.stdin.read() or "{}")
+                result = fill_order(int(sys.argv[2]), ticket)
         else:
-            result = {"error": "ACTION_UNAVAILABLE"}
+            reader = AccessibilityReader()
+            if action in ("trust", "permission"):
+                result = {"trusted": reader.trusted(prompt=action == "permission")}
+            elif action in ("snapshot", "watchlist"):
+                result = reader.snapshot(int(sys.argv[2]), watchlist=action == "watchlist")
+            else:
+                result = {"error": "ACTION_UNAVAILABLE"}
     except Exception:
         result = {"error": "READ_FAILED"}
     print(json.dumps(result, ensure_ascii=False, allow_nan=False))

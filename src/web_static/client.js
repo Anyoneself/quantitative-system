@@ -78,6 +78,7 @@ async function clientRequest(action = null, body = {}) {
     if (!response.ok || !payload.ok) {
       const error = new Error(payload.error || "连接检查失败。");
       error.hasConnection = Boolean(payload.connection);
+      error.payload = payload;
       throw error;
     }
     return payload;

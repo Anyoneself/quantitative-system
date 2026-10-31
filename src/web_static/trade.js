@@ -111,6 +111,128 @@ document.querySelector("#trade-client-open").addEventListener("click", async () 
   }
 });
 
+// ---------- 自动填单 · 人工确认 ----------
+document.querySelector("#trade-probe").addEventListener("click", async () => {
+  if (clientBusy) return;
+  clientBusy = true;
+  renderClientConnection();
+  setText("#trade-fill-status", "正在探测同花顺交易页控件...");
+  try {
+    const payload = await clientRequest("trade-form-probe", {});
+    renderTradeProbe(payload.probe, payload.probed_at);
+    setText("#trade-fill-status", payload.probe.ready
+      ? "已唯一识别代码、价格、数量输入框，可以尝试自动填单。"
+      : "未能唯一识别交易表单，请在同花顺打开买入/卖出页后重新探测；下方列出已发现的控件。");
+  } catch (error) {
+    invalidateClientView(error);
+    setText("#trade-fill-status", `探测失败：${error.message}`);
+    if (error.payload?.probe) renderTradeProbe(error.payload.probe, null);
+  } finally {
+    clientBusy = false;
+    renderClientConnection();
+  }
+});
+
+document.querySelector("#trade-fill-button").addEventListener("click", async () => {
+  renderTradeFreshness();
+  if (!tradeDraft || clientBusy) return;
+  const draft = tradeDraft;
+  const pressSubmit = document.querySelector("#trade-press-submit").checked;
+  if (pressSubmit && !window.confirm("系统将在填好后点击买入/卖出按钮。若客户端已关闭确认弹窗，这会直接提交委托。确定继续？")) return;
+  const version = tradeRequestVersion;
+  clientBusy = true;
+  renderClientConnection();
+  setText("#trade-fill-status", "正在写入同花顺交易页...");
+  document.querySelector("#trade-fill-result").classList.add("hidden");
+  try {
+    const payload = await clientRequest("fill-trade", {
+      side: draft.side, symbol: draft.symbol, price: draft.price, quantity: draft.quantity, press_submit: pressSubmit,
+    });
+    if (version !== tradeRequestVersion) return;
+    renderTradeFill(payload.fill, draft);
+    setText("#trade-status", payload.fill.submit_pressed
+      ? "已填单并点击买入/卖出；请在同花顺确认弹窗中核对后确认，系统未提交委托"
+      : "已填入同花顺交易页；请在客户端核对后手动点击买入/卖出并确认，系统未提交委托");
+    setText("#trade-fill-status", "填单完成，等待你在同花顺中人工确认。");
+  } catch (error) {
+    if (version !== tradeRequestVersion) return;
+    invalidateClientView(error);
+    setText("#trade-fill-status", `填单未完成：${error.message}`);
+    if (error.payload?.filled || error.payload?.steps) renderTradeFill({ ...error.payload, submit_pressed: Boolean(error.payload.submit_pressed) }, draft);
+    if (error.payload?.probe) renderTradeProbe(error.payload.probe, null);
+  } finally {
+    clientBusy = false;
+    renderClientConnection();
+  }
+});
+
+function renderTradeProbe(probe, probedAt) {
+  const box = document.querySelector("#trade-probe-result");
+  box.replaceChildren();
+  const head = document.createElement("p");
+  head.className = "trade-probe-head";
+  head.textContent = `控件 ${probe.control_count} 个 · ${probe.ready ? "表单可识别" : "表单未识别"}${probe.dialog_open ? " · 检测到弹窗" : ""}${probedAt ? ` · ${new Date(probedAt).toLocaleString("zh-CN")}` : ""}`;
+  box.append(head);
+  const list = document.createElement("dl");
+  list.className = "trade-probe-fields";
+  const describe = (item) => `${item.role.replace("AX", "")}${item.title ? ` “${item.title}”` : ""}${item.placeholder ? ` 占位“${item.placeholder}”` : ""}${item.nearby_label ? ` 邻近“${item.nearby_label}”` : ""}${item.settable ? " 可写" : item.role === "TextField" || item.role === "AXTextField" ? " 不可写" : ""}${item.in_sheet ? " 弹窗内" : ""}`;
+  for (const [label, items] of [["证券代码", probe.fields.symbol], ["价格", probe.fields.price], ["数量", probe.fields.quantity],
+    ["买入按钮", probe.submit_buttons.BUY], ["卖出按钮", probe.submit_buttons.SELL],
+    ["方向页签", [...probe.side_tabs.BUY, ...probe.side_tabs.SELL]], ["确认类按钮", probe.confirm_buttons]]) {
+    const row = document.createElement("div");
+    const dt = document.createElement("dt");
+    dt.textContent = label;
+    const dd = document.createElement("dd");
+    dd.textContent = items.length ? items.map(describe).join("；") : "未发现";
+    dd.dataset.state = items.length === 1 ? "one" : items.length ? "many" : "none";
+    row.append(dt, dd);
+    list.append(row);
+  }
+  box.append(list);
+  const details = document.createElement("details");
+  const summary = document.createElement("summary");
+  summary.textContent = `全部控件（${probe.controls.length}）`;
+  const ul = document.createElement("ul");
+  probe.controls.forEach((item) => {
+    const li = document.createElement("li");
+    li.textContent = `${item.path.join("/")} ${describe(item)}${item.text ? ` = ${item.text}` : ""}`;
+    ul.append(li);
+  });
+  details.append(summary, ul);
+  box.append(details);
+  box.classList.remove("hidden");
+}
+
+function renderTradeFill(fill, draft) {
+  const box = document.querySelector("#trade-fill-result");
+  box.replaceChildren();
+  const title = document.createElement("strong");
+  title.textContent = `${draft.side === "BUY" ? "买入" : "卖出"} ${draft.symbol} · 限价 ${draft.price} · ${draft.quantity} 股 · 未提交`;
+  box.append(title);
+  const list = document.createElement("ul");
+  for (const [key, label] of [["symbol", "证券代码"], ["price", "限价"], ["quantity", "数量"]]) {
+    const item = fill.filled?.[key];
+    const li = document.createElement("li");
+    li.textContent = item ? `${label}：${item.written ? "已写入" : "写入失败"}，客户端回读 “${item.readback}”` : `${label}：未写入`;
+    li.dataset.ok = String(Boolean(item?.written));
+    list.append(li);
+  }
+  const press = document.createElement("li");
+  press.textContent = fill.submit_pressed ? "已点击买入/卖出按钮" : "未点击买入/卖出按钮";
+  list.append(press);
+  const confirm = document.createElement("li");
+  if (fill.confirmation?.detected) {
+    confirm.textContent = `检测到确认弹窗：${fill.confirmation.texts.join(" ")}（按钮：${fill.confirmation.buttons.join(" / ")}）。请在同花顺中核对后点击确认。`;
+  } else if (fill.submit_pressed) {
+    confirm.textContent = "未检测到确认弹窗，请立即到同花顺核对委托是否已直接提交。";
+  } else {
+    confirm.textContent = "下一步：到同花顺核对表单，手动点击买入/卖出并确认。";
+  }
+  list.append(confirm);
+  box.append(list);
+  box.classList.remove("hidden");
+}
+
 function renderTradeDraft() {
   const draft = tradeDraft;
   const list = document.querySelector("#trade-draft-fields");
@@ -214,6 +336,8 @@ function renderTradeFreshness() {
     setText("#trade-status", "核对已失效，委托未提交，请重新核对");
   }
   document.querySelector("#trade-client-open").disabled = !tradeDraft || clientBusy || !data?.capabilities.launch;
+  document.querySelector("#trade-probe").disabled = clientBusy || !data?.capabilities.fill_order;
+  document.querySelector("#trade-fill-button").disabled = !tradeDraft || clientBusy || !data?.capabilities.fill_order;
   const symbol = document.querySelector("#trade-symbol").value.trim();
   const available = data?.snapshot?.positions.find(item => item.symbol === symbol)?.available || 0;
   setText("#trade-availability", tradeSide === "BUY" ? "主板买入：100股整数倍；手续费以客户端为准。"
