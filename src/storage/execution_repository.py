@@ -133,13 +133,15 @@ def list_fills(connection: sqlite3.Connection, *, order_id: str | None = None, s
 
 
 def insert_event(connection: sqlite3.Connection, *, at: float, kind: str, severity: str, message: str,
-                 gateway: str = "", order_id: str | None = None, detail: dict | None = None) -> int:
+                 gateway: str = "", order_id: str | None = None, detail: dict | None = None,
+                 operator: str | None = None) -> int:
     cursor = connection.execute(
         """
-        INSERT INTO execution_events(at, kind, severity, gateway, order_id, message, detail)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO execution_events(at, kind, severity, gateway, order_id, message, detail, operator)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (at, kind, severity, gateway, order_id, message, json.dumps(detail, ensure_ascii=False) if detail else None),
+        (at, kind, severity, gateway, order_id, message, json.dumps(detail, ensure_ascii=False) if detail else None,
+         operator),
     )
     return int(cursor.lastrowid)
 
@@ -277,10 +279,12 @@ def update_strategy(connection: sqlite3.Connection, strategy_id: str, changes: d
     connection.execute(
         """
         UPDATE execution_strategies SET name = ?, owner = ?, description = ?, symbols = ?, budget_margin = ?,
-            max_position_volume = ?, version = ?, updated_at = ? WHERE id = ?
+            max_position_volume = ?, rule = ?, auto_execute = ?, version = ?, updated_at = ? WHERE id = ?
         """,
         (merged["name"], merged["owner"], merged["description"], json.dumps(merged["symbols"], ensure_ascii=False),
-         merged["budget_margin"], merged["max_position_volume"], version, now, strategy_id),
+         merged["budget_margin"], merged["max_position_volume"],
+         json.dumps(merged["rule"], ensure_ascii=False) if merged.get("rule") else None,
+         1 if merged.get("auto_execute") else 0, version, now, strategy_id),
     )
     _insert_strategy_version(connection, strategy_id, version, merged, now)
     return get_strategy(connection, strategy_id)
@@ -331,7 +335,8 @@ def strategy_exposure(connection: sqlite3.Connection, strategy_id: str) -> dict:
 
 
 def _insert_strategy_version(connection: sqlite3.Connection, strategy_id: str, version: int, record: dict, now: float) -> None:
-    payload = {key: record[key] for key in ("name", "owner", "description", "symbols", "budget_margin", "max_position_volume")}
+    payload = {key: record.get(key) for key in ("name", "owner", "description", "symbols", "budget_margin",
+                                                 "max_position_volume", "rule", "auto_execute")}
     connection.execute(
         "INSERT INTO execution_strategy_versions(strategy_id, version, payload, created_at) VALUES (?, ?, ?, ?)",
         (strategy_id, version, json.dumps(payload, ensure_ascii=False), now),
@@ -341,7 +346,31 @@ def _insert_strategy_version(connection: sqlite3.Connection, strategy_id: str, v
 def _strategy_from_row(row: sqlite3.Row) -> dict:
     data = dict(row)
     data["symbols"] = json.loads(data.get("symbols") or "[]")
+    data["rule"] = json.loads(data["rule"]) if data.get("rule") else None
+    data["auto_execute"] = bool(data.get("auto_execute"))
     return data
+
+
+def insert_price(connection: sqlite3.Connection, symbol: str, at: float, price: float, source: str) -> None:
+    connection.execute("INSERT INTO execution_prices(symbol, at, price, source) VALUES (?, ?, ?, ?)",
+                       (symbol, at, float(price), source))
+
+
+def list_prices(connection: sqlite3.Connection, symbol: str, *, limit: int = 500) -> list[dict]:
+    rows = connection.execute(
+        "SELECT at, price, source FROM execution_prices WHERE symbol = ? ORDER BY at DESC, id DESC LIMIT ?",
+        (symbol, int(limit))).fetchall()
+    return [dict(row) for row in reversed(rows)]
+
+
+def latest_signal_for(connection: sqlite3.Connection, strategy_id: str, symbol: str) -> dict | None:
+    row = connection.execute(
+        """
+        SELECT * FROM execution_signals WHERE strategy_id = ? AND symbol = ? AND status NOT IN ('CANCELLED', 'EXPIRED')
+        ORDER BY created_at DESC LIMIT 1
+        """,
+        (strategy_id, symbol)).fetchone()
+    return _signal_from_row(row) if row else None
 
 
 # ---------- 信号（STR-03）与账户日终记录（ACC-06） ----------

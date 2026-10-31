@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo
 from execution.gateway import ExecutionError, ExecutionGateway, SimulationGateway
 from execution.models import TERMINAL_STATUSES, Order, OrderRequest
 from execution.risk import DEFAULT_LIMITS, RiskCheck, _symbol_allowed, evaluate_order, validate_limits
+from execution.rules import evaluate_rule, required_points, validate_rule
 from execution.contracts import PRODUCT_SPECS, _product
 from storage import execution_repository as repo
 from storage.connection import connect_database, resolve_database_path
@@ -68,6 +69,8 @@ class ExecutionService:
         self.last_recovery: dict | None = None
         self.last_reconcile: dict | None = None
         self._alert_recent: dict[tuple[str, str], float] = {}
+        self._operator = threading.local()
+        self.last_strategy_run: dict | None = None
         self.alert_status: dict = {"delivered": 0, "failed": 0, "last_error": "", "last_delivered_at": None}
 
     # ---------- 单执行者锁 ----------
@@ -176,10 +179,17 @@ class ExecutionService:
                 raise ExecutionError("STORAGE_UNAVAILABLE", f"执行档案不可写，已拒绝该操作：{exc}") from exc
             return None
 
+    def set_operator(self, name: str | None) -> None:
+        """当前请求的操作者（由 Web 层按令牌解析），写入该线程后续产生的事件。"""
+        self._operator.name = name
+
+    def current_operator(self) -> str | None:
+        return getattr(self._operator, "name", None)
+
     def _event(self, connection, kind: str, severity: str, message: str, *, order_id: str | None = None,
                detail: dict | None = None) -> None:
         repo.insert_event(connection, at=self._clock(), kind=kind, severity=severity, message=message,
-                          gateway=self._gateway.name, order_id=order_id, detail=detail)
+                          gateway=self._gateway.name, order_id=order_id, detail=detail, operator=self.current_operator())
         self._notify(kind, severity, message, order_id)
 
     def record_event(self, kind: str, severity: str, message: str, *, order_id: str | None = None,
@@ -258,6 +268,7 @@ class ExecutionService:
         with self._lock:
             self._marks[symbol] = value
             matched = self._simulation.retry_open_orders() if hasattr(self._simulation, "retry_open_orders") else 0
+        self._with_db(lambda c: repo.insert_price(c, symbol, self._clock(), value, "mark"), required=False)
         if matched:
             self._sync_gateway_state()
         return {"symbol": symbol, "mark": value, "matched": matched}
@@ -709,6 +720,121 @@ class ExecutionService:
                              datetime.fromtimestamp(event["acknowledged_at"], SHANGHAI).isoformat() if event.get("acknowledged_at") else ""])
         return buffer.getvalue()
 
+    # ---------- 可执行策略：规则 → 信号（→ 模拟盘可自动执行） ----------
+    def save_strategy_rule(self, strategy_id: str, payload: dict) -> dict:
+        self._require_primary()
+        if not isinstance(payload, dict):
+            raise ExecutionError("BAD_REQUEST", "请求必须是对象。")
+        rule = validate_rule(payload["rule"]) if payload.get("rule") else None
+        auto_execute = bool(payload.get("auto_execute", False))
+        now = self._clock()
+
+        def save(connection):
+            current = repo.get_strategy(connection, strategy_id)
+            if current is None:
+                raise ExecutionError("STRATEGY_NOT_FOUND", "策略不存在。")
+            if rule and current["symbols"] and not _symbol_allowed(rule["symbol"], current["symbols"]):
+                raise ExecutionError("BAD_REQUEST", f"规则合约 {rule['symbol']} 不在策略交易范围内。")
+            record = repo.update_strategy(connection, strategy_id, {"rule": rule, "auto_execute": auto_execute}, now)
+            self._event(connection, "STRATEGY_RULE", "warning" if auto_execute else "info",
+                        f"策略「{record['name']}」v{record['version']} 规则：{rule['type'] + ' ' + rule['symbol'] if rule else '已清除'}"
+                        f"，自动执行{'开启（仅模拟盘生效）' if auto_execute else '关闭'}", detail={"rule": rule, "auto_execute": auto_execute})
+            record["usage"] = self._strategy_usage(connection, record)
+            return record
+
+        return {"strategy": self._with_db(save, required=True)}
+
+    def _price_series(self, symbol: str, length: int) -> tuple[list[float], str]:
+        gateway = self._gateway
+        if hasattr(gateway, "klines"):
+            try:
+                closes = gateway.klines(symbol, length)
+                if len(closes) >= length:
+                    return closes, "klines"
+            except ExecutionError:
+                pass
+        rows = self._with_db(lambda c: repo.list_prices(c, symbol, limit=length), required=False) or []
+        return [float(row["price"]) for row in rows], "recorded"
+
+    def run_strategies(self, *, trigger: str = "manual", strategy_id: str | None = None) -> dict:
+        """对启用且配置了规则的策略求值并登记信号；模拟盘且开启自动执行时直接生成计划并提交通过的步骤。"""
+        with self._lock:
+            self._ensure_recovered()
+            strategies = self._with_db(lambda c: repo.list_strategies(c, include_archived=False), required=True) or []
+            now = self._clock()
+            results = []
+            for strategy in strategies:
+                if strategy_id and strategy["id"] != strategy_id:
+                    continue
+                rule = strategy.get("rule")
+                if not rule or strategy["status"] != "ACTIVE":
+                    continue
+                closes, source = self._price_series(rule["symbol"], required_points(rule) + 5)
+                outcome = {"strategy_id": strategy["id"], "name": strategy["name"], "symbol": rule["symbol"],
+                           "points": len(closes), "source": source, "signal": None, "executed": None, "skipped": None}
+                if len(closes) < required_points(rule):
+                    outcome["skipped"] = f"价格点不足（{len(closes)}/{required_points(rule)}），不输出信号"
+                    results.append(outcome)
+                    continue
+                verdict = evaluate_rule(rule, closes)
+                if verdict is None:
+                    outcome["skipped"] = "规则无明确方向，不改变目标"
+                    results.append(outcome)
+                    continue
+                latest = self._with_db(lambda c: repo.latest_signal_for(c, strategy["id"], rule["symbol"]), required=False)
+                if latest and latest["target_long"] == verdict["target_long"] and latest["target_short"] == verdict["target_short"]:
+                    outcome["skipped"] = f"目标未变化（多 {verdict['target_long']} / 空 {verdict['target_short']}），不重复登记"
+                    results.append(outcome)
+                    continue
+                signal = self.register_signals({"signals": [{
+                    "strategy_id": strategy["id"], "symbol": rule["symbol"], "target_long": verdict["target_long"],
+                    "target_short": verdict["target_short"], "reason": f"[{rule['type']}] {verdict['reason']}",
+                    "data_as_of": datetime.fromtimestamp(now, SHANGHAI).strftime("%Y-%m-%d %H:%M:%S") + f"（{source}）",
+                    "valid_seconds": rule["valid_minutes"] * 60,
+                }], "source": f"rule:{trigger}"})["signals"][0]
+                outcome["signal"] = signal["id"]
+                if strategy.get("auto_execute") and self._gateway is self._simulation and self.executor_role == "primary":
+                    outcome["executed"] = self._auto_execute(signal)
+                elif strategy.get("auto_execute"):
+                    outcome["executed"] = {"skipped": "真实通道不自动执行，请人工按信号生成计划并确认"}
+                results.append(outcome)
+            summary = {"trigger": trigger, "at": now, "evaluated": len(results),
+                       "signals": sum(1 for r in results if r["signal"]),
+                       "executed": sum(1 for r in results if r.get("executed") and r["executed"].get("submitted")),
+                       "results": results}
+            self.last_strategy_run = summary
+            if summary["signals"]:
+                self._with_db(lambda c: self._event(c, "STRATEGY_RUN", "info",
+                                                    f"规则求值（{trigger}）：{summary['evaluated']} 个策略，新信号 {summary['signals']} 条，自动执行 {summary['executed']} 条",
+                                                    detail={k: v for k, v in summary.items() if k != "results"}), required=False)
+            return summary
+
+    def _auto_execute(self, signal: dict) -> dict:
+        try:
+            plan = self.plan_from_signals({"ids": [signal["id"]]})["plan"]
+        except ExecutionError as exc:
+            return {"submitted": 0, "error": str(exc)}
+        submitted, results = 0, []
+        for step in plan["steps"]:
+            if not step["risk"]["allowed"]:
+                results.append({"step": step["step"], "status": "SKIPPED", "reason": step["risk"]["reason"]})
+                continue
+            try:
+                placed = self.place_order({"symbol": step["symbol"], "direction": step["direction"], "offset": step["offset"],
+                                           "volume": step["volume"], "price": step["price"],
+                                           "note": f"自动执行 信号 {signal['id']} 第 {step['step']} 步",
+                                           **({"strategy_id": step["strategy_id"]} if step.get("strategy_id") else {})})
+                results.append({"step": step["step"], "status": placed["order"]["status"], "order_id": placed["order"]["order_id"]})
+                if placed["order"]["status"] in ("REJECTED", "UNKNOWN"):
+                    break
+                submitted += 1
+            except ExecutionError as exc:
+                results.append({"step": step["step"], "status": "ERROR", "reason": str(exc)})
+                break
+        if submitted and submitted == len([s for s in plan["steps"] if s["risk"]["allowed"]]):
+            self.set_signal_status({"ids": [signal["id"]], "status": "EXECUTED"})
+        return {"submitted": submitted, "steps": results}
+
     # ---------- 信号（STR-03 / UI-03）：目标仓位 + 原因 + 数据时点 + 有效期，不直接触达通道 ----------
     def signals(self, query: dict) -> dict:
         limit = _query_int(query, "limit", 100, 1, 500)
@@ -987,6 +1113,8 @@ class ExecutionService:
             data = gateway.quote(symbol)
             if data.get("last_price") is not None:
                 self._marks[symbol] = float(data["last_price"])  # 真实行情同时作为保证金估算参考价
+                self._with_db(lambda c: repo.insert_price(c, symbol, self._clock(), float(data["last_price"]), "quote"),
+                              required=False)
             return {"quote": {**data, "symbol": symbol, "source": "ctp"}}
         mark = self._marks.get(symbol)
         return {"quote": {"symbol": symbol, "last_price": mark, "source": "mark",
@@ -1246,7 +1374,8 @@ class ExecutionService:
 
         counts = self._with_db(load, required=False) or {}
         return {"status": self.status(), "counts": counts, "storage_error": self.storage_error,
-                "last_recovery": self.last_recovery, "last_reconcile": self.last_reconcile}
+                "last_recovery": self.last_recovery, "last_reconcile": self.last_reconcile,
+                "last_strategy_run": self.last_strategy_run}
 
     # ---------- 日报 ----------
     def daily_report(self, query: dict) -> dict:

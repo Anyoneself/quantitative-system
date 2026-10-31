@@ -8,7 +8,7 @@
       content="QuantLab 提供账户总览、股票买入候选和持仓卖出建议。"
     />
     <title>QuantLab · 量化投资工作台</title>
-    <link rel="stylesheet" href="/styles.css?v=20261031-ops5" />
+    <link rel="stylesheet" href="/styles.css?v=20261031-rec" />
   </head>
   <body>
     <div class="app-shell">
@@ -182,19 +182,31 @@
             </div>
 
             <div class="overview-view hidden" data-view="ops">
-              <section class="ops-head">
+              <div class="view-tabs" id="ops-tabs" role="tablist" aria-label="运行与风险分区">
+                <button type="button" role="tab" class="view-tab active" data-ops-tab-button="health" aria-selected="true">运行健康</button>
+                <button type="button" role="tab" class="view-tab" data-ops-tab-button="events" aria-selected="false">事件中心</button>
+                <button type="button" role="tab" class="view-tab" data-ops-tab-button="backup" aria-selected="false">备份与日历</button>
+                <button type="button" role="tab" class="view-tab" data-ops-tab-button="alerts" aria-selected="false">告警推送</button>
+              </div>
+              <section class="ops-readiness" data-ops-tab="health" aria-label="实盘就绪检查">
+                <div class="ops-events-head">
+                  <div><h2>实盘就绪检查</h2><p class="client-boundary" id="ops-readiness-summary">尚未检查</p></div>
+                </div>
+                <ul id="ops-readiness" class="ops-readiness-list"></ul>
+              </section>
+              <section class="ops-head" data-ops-tab="health">
                 <div><h2>运行健康</h2><p class="client-boundary" id="ops-summary" data-state="">尚未检查</p></div>
                 <button id="ops-refresh" class="secondary-button" type="button">重新检查</button>
               </section>
-              <div id="ops-health-grid" class="ops-health-grid"></div>
-              <section class="ops-data" aria-label="数据健康">
+              <div id="ops-health-grid" class="ops-health-grid" data-ops-tab="health"></div>
+              <section class="ops-data" aria-label="数据健康" data-ops-tab="health">
                 <div class="ops-events-head">
                   <div><h2>数据健康</h2><p class="client-boundary">本地日线、榜单归档、市场环境、原始响应、行业缓存与前向模拟会话的覆盖范围与最新时点；缓存与历史数据明确标识。</p></div>
                   <button id="ops-data-refresh" class="secondary-button" type="button">重新检查</button>
                 </div>
                 <div id="ops-data-grid" class="ops-health-grid"></div>
               </section>
-              <section class="ops-backups" aria-label="备份与恢复演练">
+              <section class="ops-backups" aria-label="备份与恢复演练" data-ops-tab="backup">
                 <div class="ops-events-head">
                   <div><h2>备份与恢复演练</h2><p class="client-boundary">用 SQLite 在线备份生成一致副本并做完整性检查；“演练”以只读方式再次校验副本可打开、哈希一致。异机副本请自行同步 data/backups。</p></div>
                   <div class="trade-fill-actions">
@@ -207,7 +219,7 @@
                   <tbody id="ops-backups"></tbody>
                 </table></div>
               </section>
-              <section class="ops-calendar" aria-label="交易日历">
+              <section class="ops-calendar" aria-label="交易日历" data-ops-tab="backup">
                 <div class="ops-events-head">
                   <div><h2>交易日历</h2><p class="client-boundary">调度器默认按周一至周五运行；在此登记交易所节假日（每行一个 YYYY-MM-DD），当天的盘前对账、日报归档与备份都会跳过。</p></div>
                   <button id="ops-holidays-save" class="secondary-button" type="button">保存节假日</button>
@@ -215,7 +227,7 @@
                 <textarea id="ops-holidays" class="futures-plan-targets" rows="3" placeholder="2026-10-01&#10;2026-10-02"></textarea>
                 <p id="ops-holidays-status" class="client-boundary"></p>
               </section>
-              <section class="ops-alerts" aria-label="告警推送">
+              <section class="ops-alerts" aria-label="告警推送" data-ops-tab="alerts">
                 <div class="ops-events-head">
                   <div><h2>告警推送</h2><p class="client-boundary">把达到等级的事件以 JSON POST 到你的 webhook（如企业微信/飞书机器人代理）；5 分钟内同类同文告警去重。未启用时事件只在页面内展示。</p></div>
                 </div>
@@ -226,7 +238,7 @@
                   <div class="trade-fill-actions futures-limits-actions"><button class="primary-button" type="submit">保存推送设置</button><span id="alerts-status" class="client-boundary"></span></div>
                 </form>
               </section>
-              <section class="ops-events" aria-label="风险与异常事件">
+              <section class="ops-events" aria-label="风险与异常事件" data-ops-tab="events">
                 <div class="ops-events-head">
                   <div><h2>风险与异常事件</h2><p class="client-boundary">风控拒绝、结果未知、通道切换、暂停与恢复等执行层事件；确认只表示已有人处理，不改变委托状态。</p></div>
                   <div class="trade-fill-actions">
@@ -236,7 +248,7 @@
                   </div>
                 </div>
                 <div class="table-scroll"><table class="data-table ops-events-table">
-                  <thead><tr><th>时间</th><th>等级</th><th>类型</th><th>说明</th><th>委托</th><th>操作</th></tr></thead>
+                  <thead><tr><th>时间</th><th>等级</th><th>类型</th><th>说明</th><th>操作者</th><th>委托</th><th>操作</th></tr></thead>
                   <tbody id="ops-events"></tbody>
                 </table></div>
               </section>
@@ -817,7 +829,15 @@
                 </div>
                 <form id="trade-form" role="tabpanel" aria-labelledby="trade-buy">
                   <label><span>持仓 / 自选股</span><select id="trade-stock-picker"><option value="">手动输入股票代码</option></select></label>
-                  <label><span>股票代码</span><input id="trade-symbol" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" placeholder="6位沪深主板代码" required /></label>
+                  <label><span>股票代码</span><input id="trade-symbol" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" placeholder="6位沪深主板代码，或从下方推荐中选择" required /></label>
+                  <div class="trade-recommend" id="trade-recommend" aria-label="推荐买入">
+                    <div class="trade-recommend-head">
+                      <span>推荐买入<small id="trade-recommend-asof"></small></span>
+                      <button id="trade-recommend-refresh" class="text-button" type="button">刷新</button>
+                    </div>
+                    <div id="trade-recommend-list" class="trade-recommend-list"><span class="client-boundary">正在读取榜单结论...</span></div>
+                    <p id="trade-recommend-note" class="client-boundary"></p>
+                  </div>
                   <div class="trade-numbers">
                     <label><span>限价（元）</span><input id="trade-price" type="number" min="0.01" max="99999.99" step="0.01" inputmode="decimal" required /></label>
                     <label><span>数量（股）</span><input id="trade-quantity" type="number" min="1" max="1000000" step="1" inputmode="numeric" required /></label>
@@ -865,7 +885,14 @@
                   <button id="futures-refresh" class="icon-button" type="button" title="刷新账户、持仓与委托" aria-label="刷新账户、持仓与委托">↻</button>
                 </div>
               </header>
-              <div class="futures-channel">
+              <div class="view-tabs" id="futures-tabs" role="tablist" aria-label="期货交易分区">
+                <button type="button" role="tab" class="view-tab active" data-futures-tab-button="trade" aria-selected="true">交易</button>
+                <button type="button" role="tab" class="view-tab" data-futures-tab-button="strategy" aria-selected="false">策略与信号</button>
+                <button type="button" role="tab" class="view-tab" data-futures-tab-button="archive" aria-selected="false">档案与报告</button>
+                <button type="button" role="tab" class="view-tab" data-futures-tab-button="settings" aria-selected="false">规格与设置</button>
+                <span id="futures-operator" class="view-tabs-note"></span>
+              </div>
+              <div class="futures-channel" data-futures-tab="trade">
                 <div class="futures-channel-state"><span class="status-dot" id="futures-channel-dot" data-live="false"></span><div><strong id="futures-channel-name">本地模拟执行器</strong><small id="futures-channel-detail">不发送真实委托</small></div></div>
                 <form id="futures-connect-form" class="futures-channel-actions">
                   <label><span>CTP 网关地址（sidecar）</span><input id="futures-gateway-url" type="url" value="http://127.0.0.1:8765" /></label>
@@ -874,8 +901,8 @@
                   <button id="futures-disconnect" class="secondary-button" type="button" disabled>回到本地模拟</button>
                 </form>
               </div>
-              <p id="futures-message" class="client-boundary" role="status">期货委托默认走本地模拟撮合。切换到 CTP 网关需先启动 sidecar（scripts/ctp_gateway.py）；连接失败不会自动回落，真实委托每笔都需确认。</p>
-              <section class="futures-risk" id="futures-risk" aria-label="下单前风控与暂停" data-halted="false">
+              <p id="futures-message" class="client-boundary" role="status" data-futures-tab="trade">期货委托默认走本地模拟撮合。切换到 CTP 网关需先启动 sidecar（scripts/ctp_gateway.py）；连接失败不会自动回落，真实委托每笔都需确认。</p>
+              <section class="futures-risk" id="futures-risk" aria-label="下单前风控与暂停" data-halted="false" data-futures-tab="trade">
                 <div class="futures-risk-head">
                   <div><h2>下单前风控</h2><p class="client-boundary" id="futures-risk-summary">限额尚未读取</p></div>
                   <div class="trade-fill-actions">
@@ -887,7 +914,7 @@
                     <button id="futures-limits-toggle" class="text-button" type="button" aria-expanded="false" aria-controls="futures-limits-form">编辑限额</button>
                   </div>
                 </div>
-                <div id="futures-reconcile-result" class="futures-risk-result hidden" aria-live="polite"></div>
+                <div id="futures-reconcile-result" class="futures-risk-result hidden" aria-live="polite" data-futures-tab="trade"></div>
                 <div class="futures-risk-gauges">
                   <div><span>当日实现盈亏 / 停机线</span><strong id="futures-daily-pnl">--</strong></div>
                   <div><span>占用保证金 / 上限</span><strong id="futures-margin-usage">--</strong></div>
@@ -913,13 +940,13 @@
                   </div>
                 </form>
               </section>
-              <div class="trade-account-strip futures-account-strip">
+              <div class="trade-account-strip futures-account-strip" data-futures-tab="trade">
                 <div><span>账户权益</span><strong id="futures-balance">--</strong></div>
                 <div><span>可用资金</span><strong id="futures-available">--</strong></div>
                 <div><span>占用保证金</span><strong id="futures-margin">--</strong></div>
                 <div><span>实现盈亏</span><strong id="futures-realized">--</strong><small id="futures-snapshot-time">尚未读取</small></div>
               </div>
-              <div class="trade-workspace">
+              <div class="trade-workspace" data-futures-tab="trade">
                 <section class="trade-entry" aria-label="期货委托">
                   <div class="trade-side-tabs" role="tablist" aria-label="委托方向">
                     <button id="futures-long" type="button" role="tab" aria-selected="true" aria-controls="futures-form" data-futures-direction="LONG">买入（做多 / 平空）</button>
@@ -957,21 +984,21 @@
                   </table></div>
                 </section>
               </div>
-              <section class="trade-holdings" aria-label="期货委托">
+              <section class="trade-holdings" aria-label="期货委托" data-futures-tab="trade">
                 <h2>委托</h2>
                 <div class="table-scroll"><table class="data-table">
                   <thead><tr><th>编号</th><th>合约</th><th>方向</th><th>开平</th><th>手数</th><th>价格</th><th>状态</th><th>已成交</th><th>归属</th><th>操作</th></tr></thead>
                   <tbody id="futures-orders"></tbody>
                 </table></div>
               </section>
-              <section class="trade-holdings" aria-label="期货成交">
+              <section class="trade-holdings" aria-label="期货成交" data-futures-tab="trade">
                 <h2>成交</h2>
                 <div class="table-scroll"><table class="data-table">
                   <thead><tr><th>时间</th><th>合约</th><th>方向</th><th>开平</th><th>手数</th><th>价格</th></tr></thead>
                   <tbody id="futures-fills"></tbody>
                 </table></div>
               </section>
-              <section class="trade-holdings futures-order-detail hidden" id="futures-order-detail" aria-label="委托追溯">
+              <section class="trade-holdings futures-order-detail hidden" id="futures-order-detail" aria-label="委托追溯" data-futures-tab="archive">
                 <div class="futures-risk-head">
                   <div><h2>委托追溯 <small id="futures-order-detail-id" class="futures-order-id"></small></h2><p class="client-boundary" id="futures-order-detail-summary">--</p></div>
                   <button id="futures-order-detail-close" class="text-button" type="button">收起</button>
@@ -982,12 +1009,33 @@
                   <div><h3>事件</h3><ul id="futures-detail-events" class="futures-detail-list"></ul></div>
                 </div>
               </section>
-              <section class="trade-holdings" aria-label="策略与预算">
+              <section class="trade-holdings" aria-label="策略与预算" data-futures-tab="strategy">
                 <div class="futures-risk-head">
                   <div><h2>策略与预算</h2><p class="client-boundary">登记名称、负责人、交易范围、保证金预算与单合约持仓上限，每次修改生成新版本；只有「启用」的策略可归属委托，预算在下单事务内原子预占。未归属策略的委托计为手工委托，对账登记的柜台委托计为外部委托。</p></div>
-                  <button id="futures-strategy-new" class="secondary-button" type="button">新建策略</button>
+                  <div class="trade-fill-actions">
+                    <button id="futures-strategy-new" class="secondary-button" type="button">新建策略</button>
+                    <button id="futures-strategies-run" class="secondary-button" type="button">立即求值规则</button>
+                  </div>
                 </div>
                 <p id="futures-budget-summary" class="client-boundary" role="status"></p>
+                <p id="futures-rule-run" class="client-boundary" role="status"></p>
+                <form id="futures-rule-form" class="futures-limits hidden">
+                  <input type="hidden" id="rule-strategy-id" />
+                  <p class="futures-mark-title" id="rule-title">配置规则</p>
+                  <label><span>规则类型</span><select id="rule-type"><option value="ma_cross">均线交叉</option><option value="breakout">区间突破</option><option value="">清除规则</option></select></label>
+                  <label><span>合约</span><input id="rule-symbol" maxlength="32" placeholder="rb2601 / SHFE.rb2601" /></label>
+                  <label><span>方向</span><select id="rule-side"><option value="both">双向</option><option value="long">只做多</option><option value="short">只做空</option></select></label>
+                  <label><span>手数</span><input id="rule-lots" type="number" min="1" max="10000" step="1" value="1" /></label>
+                  <label data-rule-field="ma_cross"><span>快线周期</span><input id="rule-fast" type="number" min="2" max="500" step="1" value="5" /></label>
+                  <label data-rule-field="ma_cross"><span>慢线周期</span><input id="rule-slow" type="number" min="2" max="500" step="1" value="20" /></label>
+                  <label data-rule-field="breakout" class="hidden"><span>回看根数</span><input id="rule-lookback" type="number" min="2" max="500" step="1" value="20" /></label>
+                  <label><span>信号有效期（分钟）</span><input id="rule-valid" type="number" min="1" max="10080" step="1" value="240" /></label>
+                  <label class="client-auto futures-limits-check"><input id="rule-auto" type="checkbox" /> 自动执行（仅模拟盘；真实通道始终人工确认）</label>
+                  <div class="trade-fill-actions futures-limits-actions">
+                    <button class="primary-button" type="submit">保存规则</button>
+                    <button id="futures-rule-cancel" class="secondary-button" type="button">取消</button>
+                  </div>
+                </form>
                 <form id="futures-strategy-form" class="futures-limits hidden">
                   <input type="hidden" id="strategy-id" />
                   <label><span>名称</span><input id="strategy-name" maxlength="60" required /></label>
@@ -1002,11 +1050,11 @@
                   </div>
                 </form>
                 <div class="table-scroll"><table class="data-table">
-                  <thead><tr><th>策略</th><th>负责人</th><th>状态</th><th>版本</th><th>范围</th><th>预算</th><th>占用 / 预占</th><th>剩余</th><th>持仓手数</th><th>操作</th></tr></thead>
+                  <thead><tr><th>策略</th><th>负责人</th><th>状态</th><th>版本</th><th>范围</th><th>规则</th><th>预算</th><th>占用 / 预占</th><th>剩余</th><th>持仓手数</th><th>操作</th></tr></thead>
                   <tbody id="futures-strategies"><tr><td colspan="10" class="futures-empty">正在读取...</td></tr></tbody>
                 </table></div>
               </section>
-              <section class="trade-holdings" aria-label="信号">
+              <section class="trade-holdings" aria-label="信号" data-futures-tab="strategy">
                 <div class="futures-risk-head">
                   <div><h2>信号</h2><p class="client-boundary">统一策略输出：目标仓位、原因、数据时点与有效期。信号不直接触达通道，只能按信号生成调仓计划再经风控逐笔提交；外部研究进程也可 POST /api/execution/signals 登记。</p></div>
                   <div class="trade-fill-actions">
@@ -1034,7 +1082,7 @@
                   <tbody id="futures-signals"><tr><td colspan="10" class="futures-empty">正在读取...</td></tr></tbody>
                 </table></div>
               </section>
-              <section class="trade-holdings" aria-label="调仓计划">
+              <section class="trade-holdings" aria-label="调仓计划" data-futures-tab="strategy">
                 <div class="futures-risk-head">
                   <div><h2>调仓计划</h2><p class="client-boundary">填写目标持仓（每行：合约 多头手数 空头手数 [限价]），系统按当前持仓算差额，先平后开，并对每步做只读风控预检；提交时逐笔确认并重新检查。</p></div>
                   <form id="futures-plan-form" class="futures-inline-form">
@@ -1050,7 +1098,7 @@
                   <tbody id="futures-plan-steps"><tr><td colspan="8" class="futures-empty">尚未生成计划</td></tr></tbody>
                 </table></div>
               </section>
-              <section class="trade-holdings" aria-label="委托档案">
+              <section class="trade-holdings" aria-label="委托档案" data-futures-tab="archive">
                 <div class="futures-risk-head">
                   <div><h2>委托档案</h2><p class="client-boundary">按日期与状态查询持久化的委托记录，含风控拒绝与结果未知的委托；重启后仍可查。</p></div>
                   <form id="futures-history-form" class="futures-inline-form">
@@ -1067,7 +1115,7 @@
                   <tbody id="futures-history"><tr><td colspan="10" class="futures-empty">选择条件后查询</td></tr></tbody>
                 </table></div>
               </section>
-              <section class="trade-holdings" aria-label="执行日报">
+              <section class="trade-holdings" aria-label="执行日报" data-futures-tab="archive">
                 <div class="futures-risk-head">
                   <div><h2>执行日报</h2><p class="client-boundary">按执行档案统计当日委托、成交、风控拒绝与实现盈亏，可下载 Markdown。</p></div>
                   <form id="futures-report-form" class="futures-inline-form">
@@ -1078,7 +1126,7 @@
                 </div>
                 <div id="futures-report" class="futures-report hidden"></div>
               </section>
-              <section class="trade-holdings" aria-label="账户日终记录">
+              <section class="trade-holdings" aria-label="账户日终记录" data-futures-tab="archive">
                 <div class="futures-risk-head">
                   <div><h2>账户日终记录</h2><p class="client-boundary">每个交易日收盘后调度器记录通道账户的权益、可用、占用与当日实现盈亏，也可手动记录；出入金与费用口径以柜台为准。</p></div>
                   <button id="futures-snapshot-now" class="secondary-button" type="button">记录当前</button>
@@ -1088,7 +1136,7 @@
                   <tbody id="futures-account-history"><tr><td colspan="8" class="futures-empty">正在读取...</td></tr></tbody>
                 </table></div>
               </section>
-              <section class="trade-holdings" aria-label="合约规格">
+              <section class="trade-holdings" aria-label="合约规格" data-futures-tab="settings">
                 <div class="futures-risk-head">
                   <div><h2>合约规格</h2><p class="client-boundary">内置乘数与保证金率为常见近似值，用于模拟撮合与保证金估算，可按品种前缀或合约覆盖；真实通道以柜台参数为准。</p></div>
                   <form id="futures-contract-form" class="futures-inline-form">

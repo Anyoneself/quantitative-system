@@ -3379,3 +3379,53 @@ body.sidebar-collapsed .data-source-note { justify-content: center; padding: 10p
 /* ---------- 信号 / 操作令牌 ---------- */
 #futures-signals input[type="checkbox"] { width: 16px; height: 16px; }
 #futures-token-wrap input { min-width: 180px; }
+
+/* ---------- 分区标签与卡片化（2026-10-31 界面整理） ---------- */
+.view-tabs { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 18px 0 20px; padding: 4px; border-radius: 12px; background: var(--surface-2, #eef1f6); }
+.view-tab { height: 36px; padding: 0 16px; border: 0; border-radius: 9px; background: transparent; color: var(--text-soft); font-size: 13.5px; font-weight: 600; cursor: pointer; }
+.view-tab:hover { color: var(--text); }
+.view-tab.active { background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
+.view-tabs-note { margin-left: auto; padding: 0 10px; font-size: 12.5px; color: var(--text-soft); }
+#futures-view .trade-holdings, #futures-view .futures-risk, #futures-view .futures-channel, #futures-view .trade-workspace,
+.ops-data, .ops-backups, .ops-calendar, .ops-alerts, .ops-events, .ops-readiness {
+  margin: 0 0 18px; padding: 20px 22px; border: 1px solid var(--line); border-top: 1px solid var(--line); border-radius: var(--radius);
+  background: var(--surface); box-shadow: var(--shadow);
+}
+#futures-view .trade-workspace { gap: 32px; }
+#futures-view .futures-account-strip { margin: 0 0 18px; padding: 18px 22px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow); }
+#futures-view .trade-holdings h2, #futures-view .futures-risk-head h2, .ops-events-head h2, .ops-head h2 { font-size: 15.5px; font-weight: 650; letter-spacing: -0.2px; }
+#futures-view .trade-review-panel { border-left: 1px solid var(--line); }
+#futures-view .futures-risk[data-halted="true"] { border-color: rgba(217, 58, 47, 0.45); }
+#futures-view .client-boundary { line-height: 1.6; }
+#futures-message { margin: 0 0 18px; padding: 10px 14px; border-radius: 10px; background: var(--surface-2, #eef1f6); }
+#futures-message[data-tone="error"] { background: var(--up-soft, #fdeceb); }
+#futures-message[data-tone="ok"] { background: #e8eefc; }
+.ops-readiness-list { list-style: none; margin: 14px 0 0; padding: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 20px; }
+.ops-readiness-list li { display: grid; grid-template-columns: 44px 120px minmax(0, 1fr); gap: 10px; align-items: baseline; font-size: 12.5px; }
+.ops-readiness-list li em { font-style: normal; font-size: 11.5px; padding: 1px 8px; border-radius: 999px; text-align: center; color: var(--down); background: var(--down-soft, #e6f6ef); }
+.ops-readiness-list li[data-ok="false"][data-blocking="true"] em { color: var(--up); background: var(--up-soft, #fdeceb); }
+.ops-readiness-list li[data-ok="false"][data-blocking="false"] em { color: var(--amber); background: #fbf1dd; }
+.ops-readiness-list li span { color: var(--text-soft); }
+#ops-readiness-summary[data-state="ok"] { color: var(--down); }
+#ops-readiness-summary[data-state="critical"] { color: var(--up); }
+.ops-head { margin-bottom: 0; }
+.ops-health-grid { margin: 14px 0 18px; }
+@media (max-width: 900px) {
+  .ops-readiness-list { grid-template-columns: 1fr; }
+  #futures-view .trade-holdings, #futures-view .futures-risk, #futures-view .futures-channel, #futures-view .trade-workspace,
+  .ops-data, .ops-backups, .ops-calendar, .ops-alerts, .ops-events, .ops-readiness { padding: 16px; }
+  .view-tabs-note { margin-left: 0; flex-basis: 100%; }
+}
+
+/* ---------- 买入卖出：推荐买入一键带入 ---------- */
+.trade-recommend { display: grid; gap: 8px; padding: 12px 14px; border: 1px dashed var(--line); border-radius: 10px; background: var(--surface-2, #eef1f6); }
+.trade-recommend-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 12.5px; color: var(--text-soft); }
+.trade-recommend-head small { margin-left: 6px; font-size: 11.5px; }
+.trade-recommend-list { display: flex; flex-wrap: wrap; gap: 8px; }
+.trade-recommend-chip { display: grid; gap: 2px; text-align: left; padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); color: var(--text); cursor: pointer; box-shadow: var(--shadow); min-width: 0; }
+.trade-recommend-chip:hover { border-color: var(--blue); }
+.trade-recommend-chip strong { font-size: 13px; }
+.trade-recommend-chip span { font-size: 11.5px; color: var(--text-soft); }
+.trade-recommend-chip[data-action="BUY"] strong { color: var(--up); }
+#trade-recommend-note { margin: 0; }
+#trade-recommend-note:empty { display: none; }

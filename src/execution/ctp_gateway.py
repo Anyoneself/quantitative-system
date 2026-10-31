@@ -62,6 +62,11 @@ class CtpGateway(ExecutionGateway):
                 "datetime": data.get("datetime"), "volume": data.get("volume"),
                 "volume_multiple": data.get("volume_multiple"), "price_tick": data.get("price_tick")}
 
+    def klines(self, symbol: str, length: int, *, duration: int = 60) -> list[float]:
+        """sidecar 的 /klines：收盘价序列（默认 1 分钟），供规则引擎求值。"""
+        data = self._call("GET", f"/klines?symbol={urllib.parse.quote(symbol)}&duration={int(duration)}&length={int(length)}")
+        return [float(x) for x in data.get("closes", [])]
+
     def health(self) -> dict:
         """sidecar 的 /health 原样返回（ready / error / mode），供运行健康面板展示。"""
         return self._call("GET", "/health")

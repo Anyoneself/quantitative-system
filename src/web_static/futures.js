@@ -22,6 +22,27 @@ let futuresPlan = null;
 let futuresStrategies = [];
 let futuresStaticsDirty = true;
 let futuresSignals = [];
+let futuresTab = "trade";
+let futuresDetailOpen = false;
+
+// ---------- 分区标签：交易 / 策略与信号 / 档案与报告 / 规格与设置 ----------
+function applyFuturesTab(tab) {
+  futuresTab = ["trade", "strategy", "archive", "settings"].includes(tab) ? tab : "trade";
+  document.querySelectorAll("#futures-view [data-futures-tab]").forEach((node) => {
+    let show = node.dataset.futuresTab === futuresTab;
+    if (node.id === "futures-order-detail") show = show && futuresDetailOpen;
+    if (node.id === "futures-reconcile-result") show = show && node.childElementCount > 0;
+    node.classList.toggle("hidden", !show);
+  });
+  document.querySelectorAll("[data-futures-tab-button]").forEach((button) => {
+    const active = button.dataset.futuresTabButton === futuresTab;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-selected", String(active));
+  });
+}
+document.querySelectorAll("[data-futures-tab-button]").forEach((button) => {
+  button.addEventListener("click", () => applyFuturesTab(button.dataset.futuresTabButton));
+});
 const OPERATOR_TOKEN_KEY = "quantlab.operatorToken";
 
 function operatorToken() {
@@ -306,7 +327,8 @@ function futuresChecksList(checks) {
 
 async function loadFuturesOrderDetail(orderId) {
   const section = document.querySelector("#futures-order-detail");
-  section.classList.remove("hidden");
+  futuresDetailOpen = true;
+  applyFuturesTab("archive");
   setText("#futures-order-detail-id", orderId);
   const checks = document.querySelector("#futures-detail-checks");
   const fills = document.querySelector("#futures-detail-fills");
@@ -501,6 +523,13 @@ async function loadFuturesStatics() {
   ]);
   if (status.status === "fulfilled") {
     document.querySelector("#futures-token-wrap").classList.toggle("hidden", !status.value.operator_token_required);
+    const note = document.querySelector("#futures-operator");
+    if (!status.value.operator_token_required) note.textContent = "";
+    else if (status.value.operator) {
+      futuresRequest("/whoami").then((who) => {
+        note.textContent = `操作员 ${who.operator}：${(who.roles || []).map((r) => who.role_labels?.[r]?.split("、")[0] || r).join(" / ") || "无权限"}`;
+      }).catch(() => { note.textContent = `操作员 ${status.value.operator}`; });
+    } else note.textContent = "未识别操作员：输入令牌后才能下单或更改授权";
     if (status.value.status?.executor === "standby") {
       setFuturesMessage("本实例未持有执行锁（另一进程正在运行执行层），只能查看，不能下单或更改授权。", "error");
     }
@@ -512,6 +541,65 @@ async function loadFuturesStatics() {
   if (contracts.status === "fulfilled") renderFuturesContracts(contracts.value.contracts || []);
   else futuresEmptyRow(document.querySelector("#futures-contracts"), 5, `读取失败：${contracts.reason?.message || ""}`);
 }
+
+function openFuturesRuleForm(item) {
+  const rule = item.rule || {};
+  document.querySelector("#rule-strategy-id").value = item.id;
+  setText("#rule-title", `为「${item.name}」配置规则：规则只产出信号；自动执行只在模拟盘生效`);
+  document.querySelector("#rule-type").value = rule.type || "ma_cross";
+  document.querySelector("#rule-symbol").value = rule.symbol || (item.symbols[0] || "");
+  document.querySelector("#rule-side").value = rule.side || "both";
+  document.querySelector("#rule-lots").value = rule.lots || 1;
+  document.querySelector("#rule-fast").value = rule.fast || 5;
+  document.querySelector("#rule-slow").value = rule.slow || 20;
+  document.querySelector("#rule-lookback").value = rule.lookback || 20;
+  document.querySelector("#rule-valid").value = rule.valid_minutes || 240;
+  document.querySelector("#rule-auto").checked = Boolean(item.auto_execute);
+  updateFuturesRuleFields();
+  document.querySelector("#futures-rule-form").classList.remove("hidden");
+  document.querySelector("#futures-rule-form").scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+function updateFuturesRuleFields() {
+  const type = document.querySelector("#rule-type").value;
+  document.querySelectorAll("[data-rule-field]").forEach((node) => {
+    node.classList.toggle("hidden", node.dataset.ruleField !== type);
+  });
+}
+document.querySelector("#rule-type").addEventListener("change", updateFuturesRuleFields);
+document.querySelector("#futures-rule-cancel").addEventListener("click", () => {
+  document.querySelector("#futures-rule-form").classList.add("hidden");
+});
+document.querySelector("#futures-rule-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const id = document.querySelector("#rule-strategy-id").value;
+  const type = document.querySelector("#rule-type").value;
+  const body = { auto_execute: document.querySelector("#rule-auto").checked };
+  if (type) {
+    body.rule = {
+      type, symbol: document.querySelector("#rule-symbol").value.trim(), side: document.querySelector("#rule-side").value,
+      lots: Number(document.querySelector("#rule-lots").value), valid_minutes: Number(document.querySelector("#rule-valid").value),
+      ...(type === "ma_cross"
+        ? { fast: Number(document.querySelector("#rule-fast").value), slow: Number(document.querySelector("#rule-slow").value) }
+        : { lookback: Number(document.querySelector("#rule-lookback").value) }),
+    };
+  }
+  if (body.auto_execute && !window.confirm("开启自动执行后，模拟盘会按规则信号自动生成计划并提交通过风控的步骤。真实通道不受影响。确定？")) return;
+  await runFuturesAction(async () => {
+    const payload = await futuresRequest(`/strategies/${encodeURIComponent(id)}/rule`, body);
+    document.querySelector("#futures-rule-form").classList.add("hidden");
+    showToast(`策略「${payload.strategy.name}」规则已保存为 v${payload.strategy.version}`);
+  }, "规则未保存");
+});
+document.querySelector("#futures-strategies-run").addEventListener("click", async () => {
+  await runFuturesAction(async () => {
+    const payload = await futuresRequest("/strategies/run", {});
+    const run = payload.run;
+    const lines = run.results.map((r) => `${r.name}：${r.signal ? `新信号${r.executed?.submitted ? `，自动提交 ${r.executed.submitted} 步` : ""}` : (r.skipped || "无变化")}（${r.points} 个价格点，${r.source === "klines" ? "K 线" : "记录价"}）`);
+    setText("#futures-rule-run", run.evaluated ? `规则求值 ${new Date(run.at * 1000).toLocaleTimeString("zh-CN")}：${lines.join("；")}` : "没有启用且配置了规则的策略");
+    showToast(run.signals ? `产生 ${run.signals} 条信号` : "规则无新信号");
+  }, "规则求值失败");
+});
 
 const FUTURES_SIGNAL_STATUS = { NEW: "待处理", PLANNED: "已生成计划", EXECUTED: "已执行", EXPIRED: "已过期", CANCELLED: "已取消" };
 
@@ -815,6 +903,7 @@ function renderFuturesReconcile(result) {
   head.dataset.allowed = String(Boolean(result.ok));
   head.textContent = result.error ? `对账未完成：${result.error}` : result.summary;
   box.append(head);
+  applyFuturesTab("trade");
   const list = document.createElement("ul");
   list.className = "futures-detail-list";
   (result.resolved || []).forEach((item) => list.append(futuresListItem(
@@ -982,7 +1071,8 @@ document.querySelector("#futures-report-form").addEventListener("submit", (event
 });
 document.querySelector("#futures-report-download").addEventListener("click", downloadFuturesReport);
 document.querySelector("#futures-order-detail-close").addEventListener("click", () => {
-  document.querySelector("#futures-order-detail").classList.add("hidden");
+  futuresDetailOpen = false;
+  applyFuturesTab(futuresTab);
 });
 
 // ---------- 调仓计划 ----------
@@ -1123,7 +1213,7 @@ function renderFuturesStrategies(strategies, summary) {
     if ([...select.options].some((option) => option.value === current)) select.value = current;
   });
   if (!strategies.length) {
-    futuresEmptyRow(body, 10, "尚未登记策略；未归属策略的委托按手工委托记录");
+    futuresEmptyRow(body, 11, "尚未登记策略；未归属策略的委托按手工委托记录");
     return;
   }
   body.replaceChildren(...strategies.map((item) => {
@@ -1148,8 +1238,17 @@ function renderFuturesStrategies(strategies, summary) {
       button.addEventListener("click", () => changeFuturesStrategyStatus(item, next));
       actions.append(button);
     });
+    const ruleButton = document.createElement("button");
+    ruleButton.type = "button";
+    ruleButton.className = "text-button futures-detail-button";
+    ruleButton.textContent = "规则";
+    ruleButton.addEventListener("click", () => openFuturesRuleForm(item));
+    actions.append(ruleButton);
+    const ruleText = item.rule
+      ? `${item.rule.type === "ma_cross" ? `MA${item.rule.fast}/${item.rule.slow}` : `突破${item.rule.lookback}`} ${item.rule.symbol} ${item.rule.lots} 手${item.auto_execute ? " · 自动" : ""}`
+      : "无";
     return futuresRow([
-      item.name, item.owner || "--", status, `v${item.version}`, item.symbols.length ? item.symbols.join(", ") : "不限",
+      item.name, item.owner || "--", status, `v${item.version}`, item.symbols.length ? item.symbols.join(", ") : "不限", ruleText,
       formatOptionalNumber(item.budget_margin, 0),
       `${formatOptionalNumber(item.usage.margin_used, 0)} / ${formatOptionalNumber(item.usage.margin_reserved, 0)}`,
       formatOptionalNumber(item.usage.budget_left, 0), String(item.usage.held_lots), actions,
@@ -1205,3 +1304,4 @@ document.querySelector("#futures-strategy-form").addEventListener("submit", asyn
   document.querySelector("#futures-report-date").value = local;
 })();
 renderFuturesStatus(null);
+applyFuturesTab("trade");

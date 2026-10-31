@@ -1,0 +1,12 @@
+[
+  {
+    "name": "trader",
+    "token_sha256": "<python3 -c \"import hashlib;print(hashlib.sha256(b'your-token').hexdigest())\">",
+    "roles": ["trade"]
+  },
+  {
+    "name": "risk-admin",
+    "token_sha256": "<sha256 of another token>",
+    "roles": ["risk", "release", "admin"]
+  }
+]

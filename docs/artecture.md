@@ -139,6 +139,12 @@ GET/POST /api/execution/signals · POST /signals/plan · POST /signals/status
                               信号只能生成调仓计划再经风控逐笔提交，状态 待处理→已生成计划→已执行 / 已过期 / 已取消
 GET/POST /api/execution/contracts  合约规格目录（DATA-01）：内置乘数/保证金率 + 用户覆盖（按品种或合约）
 GET /api/execution/account-history · POST /api/execution/account-snapshot   账户日终记录（ACC-06），调度器收盘后自动记录
+POST /api/execution/strategies/<id>/rule · POST /strategies/run · GET /rules
+                              可执行策略（execution/rules.py）：均线交叉 / 区间突破规则对价格序列求值产出信号；价格序列来自
+                              真实通道 K 线（sidecar /klines）或本系统记录的标记价/行情点；调度器在日盘 09:00-15:00 每 60 秒求值；
+                              开启“自动执行”的策略只在模拟盘自动生成计划并提交通过风控的步骤，真实通道始终人工确认
+GET /api/execution/whoami     按 X-Operator-Token 识别的操作员与角色（execution/operators.py：config/operators.json，trade / risk / release / admin）
+GET /api/ops/live-readiness   实盘就绪检查（阶段 C 清单）：tqsdk 环境、sidecar、限额、暂停、执行权为阻断项；策略、预算、备份、日历、分权、告警、对账为建议项
 GET/POST /api/execution/alerts 告警推送设置（webhook、最低等级）；GET /alerts/summary 未确认事件计数（导航角标）
 GET /api/ops/health           api/ops.py：数据库、执行层、CTP sidecar、对账核实、交易时段调度、告警推送、数据库备份、存储容量、
                               榜单调度、研究进程、后台观察、市场环境、只读桥
@@ -155,8 +161,9 @@ GET /api/ops/scheduler · POST /api/ops/scheduler/run   execution/scheduler.py�
 重启恢复（OPS-04）：模拟执行器首次使用时按档案重放成交重建持仓与实现盈亏、恢复未完成挂单（需重新设置标记价才撮合）；
 真实通道的状态以柜台为准，不从档案重建，只做对账。对账不自动抹平差异：外部委托只登记并告警，持仓差异只展示。
 
-操作令牌（SEC-01）：设置环境变量 `EXECUTION_OPERATOR_TOKEN` 后，下单、连接、暂停/恢复、限额、撤销全部、告警设置、合约覆盖、策略状态
-变更都要求请求头 `X-Operator-Token`，只读接口不受影响，令牌由页面存于 sessionStorage，不落库。单执行者（OPS-06）：Web 进程以
+操作员与角色（SEC-01/03）：`config/operators.json` 登记操作员（名称、令牌 SHA-256、角色），角色 trade（下单/撤单/提交计划）、
+risk（限额/暂停/策略状态与规则/撤销全部）、release（连接真实通道）、admin（告警/合约/日历）；只配置 `EXECUTION_OPERATOR_TOKEN`
+时视为单个全角色操作员；都未配置则不校验。每条事件记录操作者（迁移 10 的 operator 列）。令牌由页面存于 sessionStorage，不落库。单执行者（OPS-06）：Web 进程以
 `.execution.lock` 文件锁持有执行权，拿不到锁的第二个进程为只读备用实例，所有会产生委托或改变授权的操作返回 EXECUTOR_STANDBY。
 备份可配置 `QUANT_BACKUP_MIRROR_DIR` 异机镜像目录（挂载盘 / 同步目录），复制后校验哈希。
 连接 CTP 真实通道（SEC-04）要求 confirm=true 且风控限额已由用户保存（默认值不能上实盘），连接时写入发布记录
@@ -206,6 +213,7 @@ quantitative-system/
 ├── .env.example                     # 一键启动配置：监听、Colima 资源、安装开关、等待时间及可信备用源
 ├── config/                          # 配置示例
 │   ├── research.example.json        # 组合策略、模拟执行与研究验收参数
+│   ├── operators.example.json       # 期货执行操作员与角色示例（令牌只存 SHA-256；真实文件 operators.json 已忽略）
 │   ├── runtime.example.env          # 行情请求、限速、重试与扫描参数
 │   └── stock_pool.example.txt       # 股票池代码示例
 ├── docs/                            # 项目结构说明
@@ -240,7 +248,9 @@ quantitative-system/
 │   │   ├── contracts.py             # 常见期货品种的合约乘数与近似保证金率，按品种前缀匹配（兼容 tqsdk 交易所前缀），供模拟估算
 │   │   ├── ctp_gateway.py           # CtpGateway：经本机 HTTP 调用 tqsdk sidecar，映射委托状态/持仓/账户/成交；不可达时报错不回落
 │   │   ├── risk.py                  # 下单前风控：限额校验、暂停新增、保证金/持仓/频率/白名单/当日亏损逐项检查并返回可解释结果
-│   │   ├── scheduler.py             # 交易时段调度：盘前对账核实、收盘后日报归档、日终备份；到点幂等、失败重试、状态供健康面板
+│   │   ├── scheduler.py             # 交易时段调度：盘前对账核实、收盘后日报归档与账户记录、日终备份、日盘每 60 秒规则求值；节假日跳过
+│   │   ├── rules.py                 # 内置策略规则：均线交叉 / 区间突破的校验与求值，只输出目标仓位与原因
+│   │   ├── operators.py             # 操作员账户与角色：令牌识别、按动作要求角色、单令牌兼容模式
 │   │   └── service.py               # ExecutionService：持有当前网关、标记价、风控门禁、意图先落库再发送、档案/事件/追溯/日报、重启恢复与对账核实（未核实则自动暂停）、显式 connect_live / use_simulation
 │   ├── desktop/                    # 仅在本机开放的同花顺只读连接
 │   │   ├── __init__.py              # 本机连接包标识
@@ -319,7 +329,8 @@ quantitative-system/
 │   │   ├── experiments.py           # 组合实验请求、历史报告读取与归档完整性校验
 │   │   ├── paper.py                 # 本机前向创建、追加行情、运行控制与预期版本校验、完整只读视图
 │   │   ├── workbench.py             # 研究同源及令牌校验、数据/版本/任务/比较/后台观察接口
-│   │   └── ops.py                   # 运行健康汇总（含调度、告警、备份、容量）与数据健康面板（日线库、归档、缓存、会话覆盖与时点）
+│   │   ├── ops.py                   # 运行健康汇总（含调度、告警、备份、容量）、数据健康面板与实盘就绪清单
+│   │   └── recommendations.py       # 买入推荐：合并榜单归档与本轮扫描中的“买入观察”结论，供买卖表单一键带入（只读，不重算）
 │   ├── output/                     # 分析结果格式化
 │   │   ├── __init__.py              # 输出包标识
 │   │   └── formatter.py             # 买入观察和卖出风险结果的文本与 JSON 输出
@@ -331,9 +342,9 @@ quantitative-system/
 │       ├── sidebar.js              # 左侧导航：分组折叠、子项直达（研究子页 / 榜单与个股 / 总览四个独立视图含运行与风险 / 买卖页的股票买卖与期货交易两个子视图）、顶栏面包屑、收窄模式、市场脉搏迷你走势与扫描进度；页内不再有搜索框与切换标签
 │       ├── experiments.js          # 独立组合实验、报告与共享图表、来源版本及前向入口
 │       ├── client.js               # 设置页连接与权限、可见页自动同步、风险/建议轮询及过期阻断
-│       ├── trade.js                # 买卖表单、草稿核对与失效、逐字段复制、交易页探测与“填入同花顺、人工确认”，不提交交易
-│       ├── futures.js              # 期货交易子视图：通道切换与实盘发布确认、风控面板（限额、暂停/恢复、对账核实）、策略与预算登记/版本/状态、下单撤单与逐项风控结果（含策略归属）、调仓计划、标记价、快照轮询与过期标识、委托追溯、档案查询、执行日报下载
-│       ├── ops.js                  # 总览「运行与风险」视图：运行健康与数据健康卡片、备份列表与恢复演练、交易日历、告警推送设置、事件中心（等级筛选、人工确认、CSV 导出、15 秒轮询）
+│       ├── trade.js                # 买卖表单、推荐买入一键带入（代码 / 参考价 / 按建议仓位折算数量）、草稿核对与失效、逐字段复制、交易页探测与“填入同花顺、人工确认”，不提交交易
+│       ├── futures.js              # 期货交易子视图（交易 / 策略与信号 / 档案与报告 / 规格与设置四个分区标签）：通道切换与实盘发布确认、风控面板、策略登记/版本/状态/规则与自动执行、信号与计划、下单撤单与逐项风控结果、委托追溯、档案、日报、账户记录、合约规格、操作员令牌
+│       ├── ops.js                  # 总览「运行与风险」视图（运行健康 / 事件中心 / 备份与日历 / 告警推送四个分区标签）：实盘就绪清单、运行与数据健康卡片、事件中心（含操作者、确认、CSV）、备份与演练、交易日历、告警设置
 │       ├── automation.js           # 实盘配置表单、接入检查与未保存输入保护，启动按钮不可用
 │       ├── paper.js                # 前向模拟创建、推进、暂停恢复、证据报告及来源实验
 │       └── workbench.js            # 数据导入采集、数字参数配置、版本保存、异步任务、实验比较及后台观察控制

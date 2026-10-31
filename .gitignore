@@ -6,3 +6,4 @@ __pycache__/
 config/runtime.env
 .env
 .venv-ctp/
+config/operators.json

@@ -348,4 +348,93 @@ function renderTradeFreshness() {
     ? formatOptionalNumber(Math.round(price * 100) * quantity / 100) : "--");
 }
 
+// ---------- 推荐买入：榜单“买入观察”结论一键带入 ----------
+let tradeRecommendationVersion = 0;
+
+async function loadTradeRecommendations() {
+  const version = ++tradeRecommendationVersion;
+  const list = document.querySelector("#trade-recommend-list");
+  try {
+    const payload = await requestJson("/api/trade/recommendations", { cache: "no-store" });
+    if (version !== tradeRecommendationVersion) return;
+    renderTradeRecommendations(payload);
+  } catch (error) {
+    if (version !== tradeRecommendationVersion) return;
+    list.replaceChildren();
+    const note = document.createElement("span");
+    note.className = "client-boundary";
+    note.textContent = `读取榜单结论失败：${error.message}`;
+    list.append(note);
+  }
+}
+
+function renderTradeRecommendations(payload) {
+  const list = document.querySelector("#trade-recommend-list");
+  list.replaceChildren();
+  const items = payload.recommendations.length ? payload.recommendations : payload.watch;
+  setText("#trade-recommend-asof", payload.as_of ? ` · 榜单 ${payload.as_of}` : "");
+  setText("#trade-recommend-note", payload.note);
+  if (!items.length) {
+    const link = document.createElement("button");
+    link.type = "button";
+    link.className = "text-button";
+    link.textContent = "去行情中心更新候选 →";
+    link.addEventListener("click", () => navigateTo("market", "scan"));
+    list.append(link);
+    return;
+  }
+  items.forEach((item) => {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "trade-recommend-chip";
+    chip.dataset.action = item.action;
+    const positionText = item.position_pct ? `${(Number(item.position_pct) * 100).toFixed(1)}%` : "";
+    chip.title = `${item.reason || ""}${item.stop_price ? `\n止损参考 ${formatOptionalNumber(item.stop_price)}` : ""}${positionText ? `\n建议仓位 ${positionText}` : ""}`;
+    const name = document.createElement("strong");
+    name.textContent = `${item.name} ${item.symbol}`;
+    const meta = document.createElement("span");
+    meta.textContent = `${item.action === "BUY" ? "买入观察" : "观察"} · 评分 ${item.score ?? "--"} · 参考价 ${formatOptionalNumber(item.price)}`
+      + (positionText ? ` · 仓位 ${positionText}` : "");
+    chip.append(name, meta);
+    chip.addEventListener("click", () => applyTradeRecommendation(item));
+    list.append(chip);
+  });
+}
+
+function applyTradeRecommendation(item) {
+  selectTradeSide("BUY");
+  document.querySelector("#trade-symbol").value = item.symbol;
+  document.querySelector("#trade-stock-picker").value = "";
+  if (item.price) document.querySelector("#trade-price").value = Number(item.price).toFixed(2);
+  const cash = Number(clientConnection?.snapshot?.funds?.available_cash);
+  const quantityInput = document.querySelector("#trade-quantity");
+  let hint = "";
+  const positionText = item.position_pct ? `${(Number(item.position_pct) * 100).toFixed(1)}%` : "";
+  if (item.price && Number.isFinite(cash) && cash > 0 && item.position_pct) {
+    const budget = cash * Number(item.position_pct);
+    const lots = Math.floor(budget / Number(item.price) / 100);
+    if (lots > 0) {
+      quantityInput.value = String(lots * 100);
+      hint = `按可用资金 ${formatOptionalNumber(cash)} 与建议仓位 ${positionText} 折算 ${lots * 100} 股，可自行调整。`;
+    } else {
+      quantityInput.value = "";
+      hint = `可用资金 ${formatOptionalNumber(cash)} 按建议仓位 ${positionText} 不足 100 股，请手动填写数量。`;
+    }
+  } else {
+    hint = Number.isFinite(cash) && cash > 0 ? "榜单未给出建议仓位，请手动填写数量。" : "尚未同步账户资金，无法折算数量；请先在系统设置同步后再填写数量。";
+  }
+  invalidateTradeDraft();
+  setTradeError("");
+  renderTradeFreshness();
+  setText("#trade-status", `已带入 ${item.name} ${item.symbol}（${item.action === "BUY" ? "买入观察" : "仅观察"}，评分 ${item.score ?? "--"}）。${hint} 榜单结论不是交易指令，请核对后再提交。`);
+  document.querySelector(quantityInput.value ? "#trade-review" : "#trade-quantity").focus();
+}
+
+document.querySelector("#trade-recommend-refresh").addEventListener("click", () => loadTradeRecommendations());
+window.addEventListener("hashchange", () => { if (window.location.hash.slice(1) === "trade") loadTradeRecommendations(); });
+if ((window.location.hash.slice(1) || "overview") === "trade") loadTradeRecommendations();
+document.querySelectorAll('.nav-item[data-page="trade"], .nav-sub-item[data-target="trade"]').forEach((node) => {
+  node.addEventListener("click", () => loadTradeRecommendations());
+});
+
 renderTrading();

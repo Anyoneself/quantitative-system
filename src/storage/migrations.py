@@ -330,6 +330,25 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
             """,
         ),
     ),
+    (
+        10,
+        (
+            # 可执行策略规则与自动执行开关、价格序列（规则引擎输入）、事件操作者（SEC-03）。
+            "ALTER TABLE execution_strategies ADD COLUMN rule TEXT",
+            "ALTER TABLE execution_strategies ADD COLUMN auto_execute INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE execution_events ADD COLUMN operator TEXT",
+            """
+            CREATE TABLE execution_prices (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                symbol TEXT NOT NULL,
+                at REAL NOT NULL,
+                price REAL NOT NULL CHECK (price > 0),
+                source TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX execution_prices_symbol_idx ON execution_prices(symbol, at)",
+        ),
+    ),
 )
 
 

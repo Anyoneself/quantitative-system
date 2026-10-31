@@ -5,6 +5,21 @@ const OPS_STATE_LABELS = { ok: "正常", warning: "警告", critical: "严重", 
 const OPS_SEVERITY_LABELS = { info: "信息", warning: "警告", critical: "严重" };
 let opsPollTimer = null;
 let opsRequestVersion = 0;
+let opsTab = "health";
+
+function applyOpsTab(tab) {
+  opsTab = ["health", "events", "backup", "alerts"].includes(tab) ? tab : "health";
+  document.querySelectorAll("[data-ops-tab]").forEach((node) => node.classList.toggle("hidden", node.dataset.opsTab !== opsTab));
+  document.querySelectorAll("[data-ops-tab-button]").forEach((button) => {
+    const active = button.dataset.opsTabButton === opsTab;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-selected", String(active));
+  });
+}
+document.querySelectorAll("[data-ops-tab-button]").forEach((button) => {
+  button.addEventListener("click", () => applyOpsTab(button.dataset.opsTabButton));
+});
+applyOpsTab("health");
 
 function opsVisible() {
   return currentPage === "overview" && typeof overviewView !== "undefined" && overviewView === "ops";
@@ -15,14 +30,17 @@ async function loadOpsView() {
   setText("#ops-summary", "正在检查...");
   if (!document.querySelector("#ops-health-grid .ops-card")) renderOpsPlaceholder("#ops-health-grid", "正在检查运行健康...");
   if (!document.querySelector("#ops-data-grid .ops-card")) renderOpsPlaceholder("#ops-data-grid", "正在检查数据健康...");
-  const [health, events, data, backups, alerts, holidays] = await Promise.allSettled([
+  const [health, events, data, backups, alerts, holidays, readiness] = await Promise.allSettled([
     requestJson("/api/ops/health", { cache: "no-store" }),
     requestJson(`/api/execution/events?${opsEventQuery()}`, { cache: "no-store" }),
     requestJson("/api/ops/data-health", { cache: "no-store" }),
     requestJson("/api/ops/backups", { cache: "no-store" }),
     requestJson("/api/execution/alerts", { cache: "no-store" }),
     requestJson("/api/execution/holidays", { cache: "no-store" }),
+    requestJson("/api/ops/live-readiness", { cache: "no-store" }),
   ]);
+  if (readiness.status === "fulfilled") renderOpsReadiness(readiness.value);
+  else setText("#ops-readiness-summary", `就绪检查失败：${readiness.reason?.message || ""}`);
   if (holidays.status === "fulfilled" && !opsHolidaysDirty) {
     document.querySelector("#ops-holidays").value = (holidays.value.holidays || []).join("\n");
     setText("#ops-holidays-status", `已登记 ${(holidays.value.holidays || []).length} 天`);
@@ -109,12 +127,34 @@ function renderOpsHealth(payload) {
   document.querySelector("#ops-summary").dataset.state = payload.overall;
 }
 
+function renderOpsReadiness(payload) {
+  const list = document.querySelector("#ops-readiness");
+  list.replaceChildren(...payload.items.map((item) => {
+    const li = document.createElement("li");
+    li.dataset.ok = String(item.ok);
+    li.dataset.blocking = String(item.blocking);
+    const label = document.createElement("strong");
+    label.textContent = item.label;
+    const text = document.createElement("span");
+    text.textContent = item.summary;
+    const tag = document.createElement("em");
+    tag.textContent = item.ok ? "通过" : (item.blocking ? "阻断" : "建议");
+    li.append(tag, label, text);
+    return li;
+  }));
+  const summary = document.querySelector("#ops-readiness-summary");
+  summary.textContent = payload.ready
+    ? `可以连接真实通道：无阻断项，${payload.warnings.length} 项建议处理`
+    : `暂不具备实盘条件：${payload.blocking.length} 项阻断，${payload.warnings.length} 项建议`;
+  summary.dataset.state = payload.ready ? "ok" : "critical";
+}
+
 function renderOpsEvents(events) {
   const body = document.querySelector("#ops-events");
   if (!events.length) {
     const row = document.createElement("tr");
     const cell = document.createElement("td");
-    cell.colSpan = 6;
+    cell.colSpan = 7;
     cell.className = "futures-empty";
     cell.textContent = document.querySelector("#ops-unacked").checked ? "没有未确认的事件" : "暂无事件";
     row.append(cell);
@@ -129,6 +169,7 @@ function renderOpsEvents(events) {
       OPS_SEVERITY_LABELS[event.severity] || event.severity,
       event.kind,
       event.message,
+      event.operator || "系统",
       event.order_id ? `${String(event.order_id).slice(0, 10)}…` : "--",
     ];
     cells.forEach((text, index) => {
@@ -142,7 +183,7 @@ function renderOpsEvents(events) {
       } else {
         cell.textContent = text;
       }
-      if (index === 4 && event.order_id) cell.title = String(event.order_id);
+      if (index === 5 && event.order_id) cell.title = String(event.order_id);
       row.append(cell);
     });
     const actionCell = document.createElement("td");
@@ -165,7 +206,7 @@ function renderOpsEventsError(message) {
   const body = document.querySelector("#ops-events");
   const row = document.createElement("tr");
   const cell = document.createElement("td");
-  cell.colSpan = 6;
+  cell.colSpan = 7;
   cell.className = "futures-empty";
   cell.textContent = `读取事件失败：${message}`;
   row.append(cell);

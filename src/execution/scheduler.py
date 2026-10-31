@@ -28,6 +28,7 @@ class ExecutionScheduler(threading.Thread):
         self._service = service
         self._report_dir = report_dir or Path(os.getenv("EXECUTION_REPORT_DIR") or DEFAULT_REPORT_DIR)
         self._retry_seconds = retry_seconds
+        self._strategy_interval = float(os.getenv("EXECUTION_STRATEGY_INTERVAL", "60"))
         self._stop = threading.Event()
         self.last_run_at: str = ""
         self.last_error: str = ""
@@ -42,8 +43,24 @@ class ExecutionScheduler(threading.Thread):
                 self.run_due_tasks()
             except Exception as exc:  # noqa: BLE001 - 调度线程不能因单次异常退出
                 self.last_error = str(exc)
+            if self.in_session():
+                try:
+                    summary = self._service.run_strategies(trigger="scheduled")
+                    self.runs["strategy_run"] = {"date": self._now().strftime("%Y-%m-%d"), "at": self._now().strftime("%H:%M:%S"),
+                                                 "ok": True, "label": "盘中规则求值",
+                                                 "detail": {"evaluated": summary["evaluated"], "signals": summary["signals"]}}
+                except Exception as exc:  # noqa: BLE001
+                    self.runs["strategy_run"] = {"date": None, "at": self._now().strftime("%H:%M:%S"), "ok": False,
+                                                 "label": "盘中规则求值", "error": str(exc)[:200]}
+                self._stop.wait(self._strategy_interval)
+                continue
             wait = self._retry_seconds if any(self.is_due(key) for key, _, _ in TASKS) else self._seconds_until_next()
-            self._stop.wait(max(30.0, wait))
+            self._stop.wait(max(30.0, min(wait, 300.0)))
+
+    def in_session(self) -> bool:
+        """日盘交易时段（09:00-15:00，上海时间，交易日）；夜盘不自动求值，避免无行情时误判。"""
+        now = self._now()
+        return self._is_trading_day(now) and (9, 0) <= (now.hour, now.minute) < (15, 0)
 
     # ---------- 到期判断 ----------
     def _now(self) -> datetime:
@@ -124,6 +141,7 @@ class ExecutionScheduler(threading.Thread):
 
     def status(self) -> dict:
         return {"alive": self.is_alive(), "last_run_at": self.last_run_at, "last_error": self.last_error,
+                "in_session": self.in_session(), "strategy_interval": self._strategy_interval,
                 "runs": self.runs, "tasks": [{"key": k, "label": label, "at": f"{h:02d}:{m:02d}", "due": self.is_due(k)}
                                             for k, label, (h, m) in TASKS]}
 

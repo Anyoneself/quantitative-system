@@ -47,9 +47,9 @@ from storage.migrations import initialize_database
 
 
 STATIC_DIR = Path(__file__).with_name("web_static")
-# 操作令牌（SEC-01）：设置 EXECUTION_OPERATOR_TOKEN 后，会产生委托或改变授权的执行接口需带 X-Operator-Token；只读接口不受影响。
-OPERATOR_TOKEN = os.getenv("EXECUTION_OPERATOR_TOKEN", "").strip()
-OPERATOR_PROTECTED = ("order", "connect", "halt", "risk", "cancel-all", "alerts", "contracts")
+# 操作员与角色（SEC-01）：config/operators.json 或 EXECUTION_OPERATOR_TOKEN 配置后，会产生委托或改变授权的执行接口
+# 需带 X-Operator-Token 并具备对应角色；只读接口不受影响。见 execution/operators.py。
+from execution import operators as operator_registry
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -207,6 +207,14 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
             return
         if path.startswith("/api/ops/"):
             self._handle_ops(path, mutation=False)
+            return
+        if path == "/api/trade/recommendations":
+            from api.recommendations import build_buy_recommendations
+            try:
+                self._send_json(build_buy_recommendations(MARKET_SCANNER))
+            except Exception as exc:  # noqa: BLE001 - 推荐只读，失败给出明确响应
+                self.log_error("买入推荐读取失败：%s", exc)
+                self._send_json({"ok": False, "error": f"买入推荐读取失败：{exc}"}, status=500)
             return
         if path == "/api/market-regime":
             force = parse_qs(parsed.query).get("refresh", ["0"])[0] == "1"
@@ -495,18 +503,21 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
             self._send_json({"ok": False, "error": str(exc), "code": exc.code}, status=403)
             return
         parts = [part for part in path.split("/")[3:] if part]
-        if mutation and OPERATOR_TOKEN and _operator_protected(parts):
-            supplied = self.headers.get("X-Operator-Token", "")
-            if not secrets.compare_digest(supplied.encode(), OPERATOR_TOKEN.encode()):
-                self._send_json({"ok": False, "error": "该操作需要有效的操作令牌（X-Operator-Token）。", "code": "OPERATOR_TOKEN"},
-                                status=403)
+        operator = operator_registry.resolve_operator(self.headers.get("X-Operator-Token", ""))
+        service.set_operator(operator["name"] if operator else None)
+        if mutation and operator_registry.gating_enabled():
+            role = operator_registry.required_role(parts)
+            if role and (operator is None or role not in operator["roles"]):
+                message = ("该操作需要有效的操作令牌（X-Operator-Token）。" if operator is None
+                           else f"操作员 {operator['name']} 没有「{operator_registry.ROLES[role]}」权限。")
+                self._send_json({"ok": False, "error": message, "code": "OPERATOR_FORBIDDEN"}, status=403)
                 return
         try:
             if mutation:
                 try:
                     payload = self._read_json()
                 except json.JSONDecodeError:
-                    if parts[:1] in (["connect"], ["disconnect"], ["reconcile"], ["cancel-all"], ["account-snapshot"]) or (len(parts) == 3 and parts[2] == "ack"):
+                    if parts[:1] in (["connect"], ["disconnect"], ["reconcile"], ["cancel-all"], ["account-snapshot"]) or parts == ["strategies", "run"] or (len(parts) == 3 and parts[2] == "ack"):
                         payload = {}
                     else:
                         raise
@@ -792,19 +803,21 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
             return
 
 
-def _operator_protected(parts: list[str]) -> bool:
-    if not parts:
-        return False
-    if parts[0] in OPERATOR_PROTECTED:
-        return True
-    return len(parts) == 3 and parts[0] == "strategies" and parts[2] == "status"
-
-
 def _execution_query(service, parts: list[str], query: dict):
     if parts == ["snapshot"]:
         return service.snapshot()
     if parts == ["status"]:
-        return {"status": service.status(), "operator_token_required": bool(OPERATOR_TOKEN)}
+        return {"status": service.status(), "operator_token_required": operator_registry.gating_enabled(),
+                "operator": service.current_operator()}
+    if parts == ["whoami"]:
+        operator = {"name": service.current_operator(), "roles": []}
+        resolved = None
+        if operator["name"]:
+            resolved = next((o for o in operator_registry.load_operators() if o["name"] == operator["name"]), None)
+        return operator_registry.describe({"name": resolved["name"], "roles": resolved["roles"]} if resolved else None)
+    if parts == ["rules"]:
+        from execution.rules import RULE_TYPES
+        return {"rule_types": RULE_TYPES, "last_run": service.last_strategy_run}
     if parts == ["signals"]:
         return service.signals(query)
     if parts == ["contracts"]:
@@ -848,6 +861,9 @@ def _ops_query(server, parts: list[str]):
     if parts == ["scheduler"]:
         scheduler = getattr(server, "execution_scheduler", None)
         return {"scheduler": scheduler.status() if scheduler else None}
+    if parts == ["live-readiness"]:
+        from api.ops import build_live_readiness
+        return build_live_readiness(server)
     return None
 
 
@@ -902,6 +918,10 @@ def _execution_mutation(service, parts: list[str], payload: dict):
         return service.save_alerts(payload)
     if parts == ["strategies"]:
         return service.save_strategy(payload)
+    if parts == ["strategies", "run"]:
+        return {"run": service.run_strategies(trigger="manual", strategy_id=(payload or {}).get("strategy_id") or None)}
+    if len(parts) == 3 and parts[0] == "strategies" and parts[2] == "rule":
+        return service.save_strategy_rule(parts[1], payload)
     if len(parts) == 2 and parts[0] == "strategies":
         return service.save_strategy(payload, strategy_id=parts[1])
     if len(parts) == 3 and parts[0] == "strategies" and parts[2] == "status":

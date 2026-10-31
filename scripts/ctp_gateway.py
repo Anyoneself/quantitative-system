@@ -12,6 +12,7 @@
   GET  /health    {"ready", "error", "mode"}
   GET  /snapshot  {"account", "positions", "orders", "trades"}
   GET  /quote?symbol=SHFE.rb2601  {"quote": {"last_price", "bid", "ask", "upper_limit", "lower_limit", "datetime"}}
+  GET  /klines?symbol=SHFE.rb2601&duration=60&length=200  {"closes": [...]}  规则引擎的价格序列
   POST /order     {"symbol", "direction": LONG|SHORT, "offset": OPEN|CLOSE, "volume", "price"?}
   POST /cancel    {"order_id"}
 direction 是本笔委托的买卖方向（LONG=BUY、SHORT=SELL），平多用 SHORT、平空用 LONG，与主系统模拟执行器一致。
@@ -192,6 +193,14 @@ def _quote(symbol: str) -> dict:
             "price_tick": _num(getattr(quote, "price_tick", None))}
 
 
+def _klines(symbol: str, duration: int, length: int) -> dict:
+    api = STATE.api
+    klines = api.get_kline_serial(symbol, duration_seconds=duration, data_length=length)
+    api.wait_update(deadline=time.time() + 5)
+    closes = [float(x) for x in klines["close"].tolist() if x == x]  # 过滤 nan
+    return {"symbol": symbol, "duration": duration, "closes": closes}
+
+
 def _snapshot() -> dict:
     api = STATE.api
     account = api.get_account()
@@ -232,6 +241,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/snapshot":
             self._guard(lambda: self._send({"ok": True, **STATE.submit(_snapshot)}))
+            return
+        if self.path.startswith("/klines"):
+            from urllib.parse import parse_qs, urlsplit
+            query = parse_qs(urlsplit(self.path).query)
+            symbol = query.get("symbol", [""])[0]
+            duration = int(query.get("duration", ["60"])[0])
+            length = min(int(query.get("length", ["200"])[0]), 2000)
+            if not symbol:
+                self._send({"ok": False, "error": "missing symbol"}, 400)
+                return
+            self._guard(lambda: self._send({"ok": True, **STATE.submit(lambda: _klines(symbol, duration, length))}))
             return
         if self.path.startswith("/quote"):
             from urllib.parse import parse_qs, urlsplit

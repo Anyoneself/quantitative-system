@@ -361,3 +361,65 @@ def _data_paper() -> dict:
     errors = [s for s in sessions if s.get("error")]
     return _item("paper", "前向模拟会话", "warning" if errors else "ok",
                  f"{len(sessions)} 个会话，{len(errors)} 个有错误记录", {"sessions": len(sessions), "errors": len(errors)})
+
+
+# ---------- 实盘就绪检查（阶段 C 验收清单） ----------
+def build_live_readiness(server) -> dict:
+    service = getattr(server, "execution_service", None)
+    items: list[dict] = []
+
+    def add(key, label, ok, summary, *, blocking=True):
+        items.append({"key": key, "label": label, "ok": bool(ok), "blocking": blocking, "summary": summary})
+
+    venv = Path(".venv-ctp/bin/python")
+    add("tqsdk", "tqsdk 运行环境", venv.exists(), ".venv-ctp 已建立" if venv.exists() else "未建立：运行 PIP_INDEX_URL=https://pypi.org/simple bash scripts/ctp_setup.sh")
+    health = None
+    try:
+        from execution.ctp_gateway import CtpGateway
+        health = CtpGateway().health()
+    except Exception as exc:  # noqa: BLE001
+        add("sidecar", "CTP sidecar", False, f"不可达：{exc}")
+    if health is not None:
+        if health.get("error"):
+            add("sidecar", "CTP sidecar", False, f"已启动但报错：{health['error']}")
+        else:
+            add("sidecar", "CTP sidecar", bool(health.get("ready")), f"就绪，模式 {health.get('mode')}" if health.get("ready") else "登录中")
+    if service is None:
+        add("service", "执行服务", False, "未初始化")
+        return {"ok": True, "ready": False, "items": items, "blocking": [i["key"] for i in items if not i["ok"] and i["blocking"]]}
+    limits = service.limits()
+    add("limits", "风控限额", not limits["defaults"], f"已保存 v{limits['revision']}" if not limits["defaults"] else "仍是默认值，实盘前必须由你保存")
+    halt = service.halt_state()
+    add("halt", "暂停状态", not halt["halted"], f"已暂停：{halt['reason']}" if halt["halted"] else "未暂停")
+    add("executor", "执行权", service.executor_role == "primary", "本实例持有执行锁" if service.executor_role == "primary" else "本实例为只读备用实例")
+    strategies = service.strategies()
+    active = strategies["summary"]["active_count"]
+    add("strategies", "启用策略", active > 0, f"{active} 个策略启用" if active else "没有启用的策略；可手工下单，但策略归属与预算不生效", blocking=False)
+    add("budget", "预算与权益", not strategies["summary"]["over_allocated"],
+        "策略预算合计未超过账户权益" if not strategies["summary"]["over_allocated"] else "策略预算合计超过账户权益", blocking=False)
+    try:
+        from storage.backup import list_backups
+        backups = list_backups()
+    except Exception:  # noqa: BLE001
+        backups = []
+    fresh = False
+    if backups:
+        try:
+            fresh = (datetime.now(timezone.utc) - datetime.fromisoformat(backups[0]["created_at"])).total_seconds() < 48 * 3600
+        except (TypeError, ValueError):
+            fresh = False
+    add("backup", "数据库备份", fresh, "48 小时内有备份" if fresh else "没有 48 小时内的备份", blocking=False)
+    holidays = service.holidays()["holidays"]
+    add("holidays", "交易日历", bool(holidays), f"已登记 {len(holidays)} 天节假日" if holidays else "未登记节假日，调度器按周一至周五运行", blocking=False)
+    from execution import operators as operator_registry
+    add("operators", "操作员分权", operator_registry.gating_enabled(), "已配置操作员令牌/角色" if operator_registry.gating_enabled() else "未配置，任何同源页面都可下单", blocking=False)
+    alerts = service.alerts()["alerts"]
+    add("alerts", "告警推送", bool(alerts.get("enabled")), "已启用 webhook 推送" if alerts.get("enabled") else "未启用，异常只在页面可见", blocking=False)
+    reconcile = service.last_reconcile
+    add("reconcile", "对账核实", bool(reconcile and reconcile.get("ok")),
+        "最近一次对账无未核实委托" if reconcile and reconcile.get("ok") else ("最近对账存在未核实委托" if reconcile else "尚未对账；连接 CTP 后自动执行"),
+        blocking=bool(reconcile and not reconcile.get("ok")))
+    blocking = [item["key"] for item in items if not item["ok"] and item["blocking"]]
+    warnings = [item["key"] for item in items if not item["ok"] and not item["blocking"]]
+    return {"ok": True, "ready": not blocking, "blocking": blocking, "warnings": warnings, "items": items,
+            "checked_at": datetime.now(timezone.utc).isoformat()}
