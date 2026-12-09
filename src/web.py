@@ -71,6 +71,9 @@ def main(argv: list[str] | None = None) -> int:
         print("执行层：另一进程持有执行锁，本实例为只读备用实例，不会发送委托。")
     server.execution_scheduler = start_execution_scheduler(server.execution_service)
     server.daily_bars_refresher = start_daily_bars_refresher(bridge=server.desktop_bridge)
+    if server.daily_bars_refresher is not None:
+        from analysis.market_view import build_market_view
+        server.daily_bars_refresher.after_refresh = lambda: build_market_view(server, MARKET_SCANNER, refresh=True)
     host, port = server.server_address
     print(f"Web 服务已启动：http://{host}:{port}")
     try:
@@ -212,6 +215,15 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
             return
         if path.startswith("/api/ops/"):
             self._handle_ops(path, mutation=False)
+            return
+        if path == "/api/market-view":
+            from analysis.market_view import build_market_view
+            try:
+                force = parse_qs(parsed.query).get("refresh", ["0"])[0] == "1"
+                self._send_json(build_market_view(self.server, MARKET_SCANNER, refresh=force))
+            except Exception as exc:  # noqa: BLE001 - 市场判断只读，失败给出明确响应
+                self.log_error("市场判断计算失败：%s", exc)
+                self._send_json({"ok": False, "error": f"市场判断计算失败：{exc}"}, status=500)
             return
         if path == "/api/guide":
             from api.guide import build_guide
@@ -366,6 +378,20 @@ class QuantWebHandler(SimpleHTTPRequestHandler):
                     return
                 if action == "fill-trade":
                     self._send_json({"ok": True, **bridge.fill_trade(payload)})
+                    return
+                if action == "client-click":
+                    self._send_json({"ok": True, **bridge.click_control(payload)})
+                    return
+                if action == "place-simulated-order":
+                    self._send_json({"ok": True, **bridge.place_simulated_order(payload)})
+                    return
+                if action == "dismiss-dialog":
+                    self._send_json({"ok": True, **bridge.dismiss_dialog()})
+                    return
+                if action == "confirm-simulated-order":
+                    if payload:
+                        raise ValueError("模拟盘确认不接受参数。")
+                    self._send_json({"ok": True, **bridge.confirm_simulated_order()})
                     return
                 if action == "automation-save":
                     self._send_json({"ok": True, "connection": bridge.configure_automation(payload)})

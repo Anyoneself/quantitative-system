@@ -8,7 +8,7 @@
       content="QuantLab 提供账户总览、股票买入候选和持仓卖出建议。"
     />
     <title>QuantLab · 量化投资工作台</title>
-    <link rel="stylesheet" href="/styles.css?v=20261031-cache" />
+    <link rel="stylesheet" href="/styles.css?v=20261031-quick" />
   </head>
   <body>
     <div class="app-shell">
@@ -42,6 +42,12 @@
 
         <nav class="primary-nav" aria-label="主导航">
           <p class="nav-section-label">工作台</p>
+          <div class="nav-group" data-group="guide">
+            <button class="nav-item" type="button" data-view-link="guide" title="开始使用">
+              <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2.3 5.2-4.7 1.8 2.3-5.2z"/></svg></span>
+              <span class="nav-label">开始使用</span>
+            </button>
+          </div>
           <div class="nav-group" data-group="overview">
             <button class="nav-item active" type="button" data-page="overview" title="总览">
               <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11.5 12 4l9 7.5"/><path d="M5 10v10h14V10"/><path d="M10 20v-6h4v6"/></svg></span>
@@ -50,11 +56,10 @@
               <span class="nav-caret" aria-hidden="true"></span>
             </button>
             <div class="nav-sub">
-              <button class="nav-sub-item" type="button" data-target="overview" data-view="guide">开始使用</button>
               <button class="nav-sub-item" type="button" data-target="overview" data-view="account">账户与持仓</button>
               <button class="nav-sub-item" type="button" data-target="overview" data-view="analytics">净值与风险</button>
               <button class="nav-sub-item" type="button" data-target="overview" data-view="market">市场环境</button>
-              <button class="nav-sub-item" type="button" data-target="overview" data-view="ops">运行与风险</button>
+              <button class="nav-sub-item" type="button" data-target="overview" data-view="judgment">市场判断</button>
             </div>
           </div>
           <div class="nav-group" data-group="market">
@@ -66,6 +71,8 @@
             <div class="nav-sub">
               <button class="nav-sub-item" type="button" data-target="market" data-mode="scan">股票榜单</button>
               <button class="nav-sub-item" type="button" data-target="market" data-mode="single">查看个股</button>
+              <button class="nav-sub-item" type="button" data-target="research">单股验证</button>
+              <button class="nav-sub-item" type="button" data-target="backtest">单股回测</button>
               <div class="nav-widget" id="nav-scan-widget" hidden>
                 <div class="nav-widget-row"><span id="nav-scan-status">待启动</span><strong id="nav-scan-count">0/0</strong></div>
                 <div class="nav-progress" aria-hidden="true"><i id="nav-scan-progress"></i></div>
@@ -84,8 +91,6 @@
             <div class="nav-sub">
               <button class="nav-sub-item" type="button" data-target="workbench">数据与版本</button>
               <button class="nav-sub-item" type="button" data-target="experiments">组合实验</button>
-              <button class="nav-sub-item" type="button" data-target="research">单股验证</button>
-              <button class="nav-sub-item" type="button" data-target="backtest">单股回测</button>
               <button class="nav-sub-item" type="button" data-target="paper">前向模拟</button>
             </div>
           </div>
@@ -100,6 +105,8 @@
             <div class="nav-sub">
               <button class="nav-sub-item" type="button" data-target="trade" data-trade-view="stock">股票买卖</button>
               <button class="nav-sub-item" type="button" data-target="trade" data-trade-view="futures">期货交易</button>
+              <button class="nav-sub-item" type="button" data-target="trade" data-trade-view="futures-strategy">期货策略与信号</button>
+              <button class="nav-sub-item" type="button" data-target="trade" data-trade-view="futures-archive">期货档案与设置</button>
             </div>
           </div>
           <div class="nav-group" data-group="automation">
@@ -115,7 +122,12 @@
             <button class="nav-item" type="button" data-page="settings" title="系统设置">
               <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></span>
               <span class="nav-label">系统设置</span>
+              <span class="nav-caret" aria-hidden="true"></span>
             </button>
+            <div class="nav-sub">
+              <button class="nav-sub-item" type="button" data-target="settings">客户端连接</button>
+              <button class="nav-sub-item" type="button" data-target="overview" data-view="ops">运行与风险</button>
+            </div>
           </div>
           <div class="data-source-note" title="股票侧为本机账户只读快照；期货侧默认本地模拟，显式连接 CTP 后才发送真实委托。">
             <span class="status-dot"></span>
@@ -259,6 +271,42 @@
                   <tbody id="ops-events"></tbody>
                 </table></div>
               </section>
+            </div>
+            <div class="overview-view hidden" data-view="judgment">
+              <section class="judgment-head">
+                <div>
+                  <h2>市场判断</h2>
+                  <p class="client-boundary" id="judgment-status">尚未读取</p>
+                </div>
+                <button id="judgment-refresh" class="secondary-button" type="button">按最新快照重算</button>
+              </section>
+              <div class="kpi-strip" id="judgment-kpis" aria-label="关键指标"></div>
+              <section class="judgment-summary">
+                <p id="judgment-regime" class="judgment-regime">市场环境：--</p>
+                <p id="judgment-summary" class="judgment-text">--</p>
+                <details class="judgment-method"><summary>评分方法与边界</summary><p id="judgment-method"></p></details>
+              </section>
+              <section class="judgment-section" aria-label="板块资金流向与明日倾向">
+                <h3>板块资金流向与明日倾向</h3>
+                <div class="table-scroll"><table class="data-table judgment-table">
+                  <thead><tr><th>板块</th><th>样本</th><th>最新一日主力净流入</th><th>近 5 日</th><th>近 20 日</th><th>流入持续度</th><th>5 日均涨幅</th><th>20 日均涨幅</th><th>明日倾向</th></tr></thead>
+                  <tbody id="judgment-sectors"></tbody>
+                </table></div>
+              </section>
+              <div class="judgment-columns">
+              <section class="judgment-section" aria-label="推荐买入">
+                <h3>推荐买入（榜单结论 × 板块倾向）</h3>
+                <div id="judgment-buy" class="judgment-cards"></div>
+              </section>
+              <section class="judgment-section" aria-label="持仓卖出建议">
+                <h3>持仓卖出建议</h3>
+                <p id="judgment-sell-note" class="client-boundary"></p>
+                <div class="table-scroll"><table class="data-table judgment-table">
+                  <thead><tr><th>持仓</th><th>建议</th><th>持仓收益</th><th>板块</th><th>理由</th><th>可卖</th><th>操作</th></tr></thead>
+                  <tbody id="judgment-sell"></tbody>
+                </table></div>
+              </section>
+              </div>
             </div>
             <div class="overview-view hidden" data-view="market">
             <section class="regime-hero" id="regime-panel" aria-label="市场环境">
@@ -927,6 +975,8 @@
                 <button type="button" role="tab" class="view-tab" data-futures-tab-button="account" aria-selected="false">账户与规格</button>
                 <span id="futures-operator" class="view-tabs-note"></span>
               </div>
+              <div class="kpi-strip" id="futures-kpis" aria-label="关键指标"></div>
+              <div class="quick-actions" id="futures-quick" aria-label="快捷操作"></div>
               <div class="futures-channel" data-futures-tab="risk">
                 <div class="futures-channel-state"><span class="status-dot" id="futures-channel-dot" data-live="false"></span><div><strong id="futures-channel-name">本地模拟执行器</strong><small id="futures-channel-detail">不发送真实委托</small></div></div>
                 <form id="futures-connect-form" class="futures-channel-actions">
@@ -1088,6 +1138,17 @@
                   <thead><tr><th>策略</th><th>负责人</th><th>状态</th><th>版本</th><th>范围</th><th>规则</th><th>预算</th><th>占用 / 预占</th><th>剩余</th><th>持仓手数</th><th>操作</th></tr></thead>
                   <tbody id="futures-strategies"><tr><td colspan="10" class="futures-empty">正在读取...</td></tr></tbody>
                 </table></div>
+              </section>
+              <section class="trade-holdings futures-strategy-detail hidden" id="futures-strategy-detail" aria-label="策略详情" data-futures-tab="strategy">
+                <div class="futures-risk-head">
+                  <div><h2>策略详情 <small id="futures-strategy-detail-title"></small></h2><p class="client-boundary" id="futures-strategy-detail-summary">--</p></div>
+                  <button id="futures-strategy-detail-close" class="text-button" type="button">收起</button>
+                </div>
+                <div class="futures-detail-grid">
+                  <div><h3>版本历史</h3><ul id="futures-strategy-versions" class="futures-detail-list"></ul></div>
+                  <div><h3>归属持仓（按档案成交推导）</h3><ul id="futures-strategy-exposure" class="futures-detail-list"></ul></div>
+                  <div><h3>最近委托</h3><ul id="futures-strategy-orders" class="futures-detail-list"></ul></div>
+                </div>
               </section>
               <section class="trade-holdings" aria-label="信号" data-futures-tab="plan">
                 <div class="futures-risk-head">
@@ -1872,14 +1933,15 @@
       <div class="help-body" id="help-body"></div>
     </aside>
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
-    <script src="/app.js?v=20261031-cache"></script>
+    <script src="/app.js?v=20261031-nav"></script>
     <script src="/insight.js?v=20261030-insight"></script>
-    <script src="/sidebar.js?v=20261031-tabs"></script>
+    <script src="/sidebar.js?v=20261031-nav"></script>
     <script src="/client.js"></script>
     <script src="/trade.js"></script>
     <script src="/futures.js"></script>
     <script src="/ops.js"></script>
     <script src="/guide.js"></script>
+    <script src="/judgment.js"></script>
     <script src="/automation.js"></script>
     <script src="/experiments.js"></script>
     <script src="/paper.js"></script>

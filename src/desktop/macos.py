@@ -119,6 +119,27 @@ class MacClient:
             raise BridgeError(data["error"], extra={key: value for key, value in data.items() if key != "error"})
         return data
 
+    def click_control(self, title):
+        from desktop.tonghuashun import BridgeError
+        data = self._helper_raw("click-control", self._single_pid(), {"title": title})
+        if data.get("error"):
+            raise BridgeError(data["error"], extra={key: value for key, value in data.items() if key != "error"})
+        return data
+
+    def dismiss_dialog(self):
+        from desktop.tonghuashun import BridgeError
+        data = self._helper_raw("dismiss-dialog", self._single_pid(), {})
+        if data.get("error"):
+            raise BridgeError(data["error"], extra={key: value for key, value in data.items() if key != "error"})
+        return data
+
+    def confirm_dialog(self):
+        from desktop.tonghuashun import BridgeError
+        data = self._helper_raw("confirm-dialog", self._single_pid(), {})
+        if data.get("error"):
+            raise BridgeError(data["error"], extra={key: value for key, value in data.items() if key != "error"})
+        return data
+
     def _helper_raw(self, action, pid, payload):
         from desktop.tonghuashun import BridgeError
         args = [sys.executable, str(Path(__file__).resolve()), action, str(pid)]
@@ -315,10 +336,17 @@ def main():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     try:
         action = sys.argv[1]
-        if action in ("trade-form", "fill-order"):
-            from desktop.trade_form import fill_order, probe
+        if action in ("trade-form", "fill-order", "click-control", "confirm-dialog", "dismiss-dialog"):
+            from desktop.trade_form import click_control, confirm_dialog, dismiss_dialog, fill_order, probe
             if action == "trade-form":
                 result = probe(int(sys.argv[2]))
+            elif action == "click-control":
+                payload = json.loads(sys.stdin.read() or "{}")
+                result = click_control(int(sys.argv[2]), str(payload.get("title", "")))
+            elif action == "confirm-dialog":
+                result = confirm_dialog(int(sys.argv[2]))
+            elif action == "dismiss-dialog":
+                result = dismiss_dialog(int(sys.argv[2]))
             else:
                 ticket = json.loads(sys.stdin.read() or "{}")
                 result = fill_order(int(sys.argv[2]), ticket)

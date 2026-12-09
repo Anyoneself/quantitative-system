@@ -15,7 +15,8 @@ function guideNavigate(target) {
     return;
   }
   if (target.page === "trade") {
-    if (typeof setTradeView === "function") setTradeView(target.tradeView || "stock");
+    const view = target.futuresTab && typeof futuresSubviewFor === "function" ? futuresSubviewFor(target.futuresTab) : (target.tradeView || "stock");
+    if (typeof setTradeView === "function") setTradeView(view);
     navigateTo("trade");
     if (target.futuresTab && typeof applyFuturesTab === "function") window.setTimeout(() => applyFuturesTab(target.futuresTab), 0);
     return;
@@ -158,6 +159,7 @@ const HELP_TOPICS = {
   "overview/account": { title: "总览 · 账户与持仓", can: ["查看同花顺只读快照的资金与持仓", "按持仓给出卖出/持有建议与提醒价", "「开始使用」面板列出系统能力与今日流程"], steps: ["先在系统设置同步账户", "回到总览查看持仓建议", "点能力卡片直达对应页面"], limits: ["快照非实时，60 秒后过期", "不会自动交易"] },
   "overview/analytics": { title: "总览 · 净值与风险", can: ["按当前持仓回放历史情景净值", "风险雷达与资产分布"], steps: ["同步账户后自动计算"], limits: ["不是真实账户净值曲线"] },
   "overview/market": { title: "总览 · 市场环境", can: ["沪深300 趋势与波动判断", "仓位上限与评分调整说明"], steps: ["进入即读取，15 分钟缓存"], limits: ["只用公开指数日线"] },
+  "overview/judgment": { title: "总览 · 市场判断", can: ["按行业聚合样本股的主力资金流向与涨幅，看资金去了哪些板块", "明日资金倾向排序（高/中/低，启发式评分）", "推荐买入（榜单结论叠加板块倾向）与持仓卖出建议，一键带入买卖表单"], steps: ["先更新榜单并同步持仓，样本更全", "看板块表与倾向，再看推荐与持仓建议", "带入表单后仍需核对并在客户端确认"], limits: ["倾向是近期动量排序，不是预测保证", "全部来自本地快照与归档，每日刷新后重算"] },
   "overview/ops": { title: "总览 · 运行与风险", can: ["就绪与健康：实盘就绪清单与分项运行健康", "数据健康：日线库、归档、缓存与会话", "事件中心、备份与日历、告警推送"], steps: ["先看就绪清单的阻断项", "事件中心逐条确认", "每日自动备份，也可手动"], limits: ["确认事件不改变委托状态"] },
   "market/scan": { title: "行情中心 · 股票榜单", can: ["按股票池筛选并给出评分、原因、风险、止损与仓位", "展开行查看完整依据"], steps: ["选股票池 → 更新候选 → 等待完成", "买入观察的股票会出现在买入页的推荐里"], limits: ["榜单结论不是交易指令"] },
   "market/single": { title: "行情中心 · 查看个股", can: ["输入 6 位代码查看评分、置信度、关键价位、K 线、资金流、背驰"], steps: ["输入代码 → 分析"], limits: ["使用公开前复权日线"] },

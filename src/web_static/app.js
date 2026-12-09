@@ -279,8 +279,8 @@ function navigateTo(page, mode = "scan") {
     node.classList.toggle("active", node.dataset.pagePanel === targetPage);
   });
   document.querySelectorAll(".nav-item[data-page]").forEach((node) => {
-    node.classList.toggle("active", node.dataset.page === targetPage
-      || (node.dataset.page === "workbench" && researchPages.includes(targetPage)));
+    const navOwner = { research: "market", backtest: "market", experiments: "workbench", paper: "workbench" };
+    node.classList.toggle("active", node.dataset.page === targetPage || navOwner[targetPage] === node.dataset.page);
   });
   window.history.replaceState(null, "", `#${targetPage}`);
   closeSidebar();

@@ -323,6 +323,10 @@ def strategy_exposure(connection: sqlite3.Connection, strategy_id: str) -> dict:
         side = "long" if (row["direction"] == "LONG") == (row["offset"] == "OPEN") else "short"
         item[side] += int(row["volume"]) if row["offset"] == "OPEN" else -int(row["volume"])
         item["last_price"] = float(row["price"])
+    for item in positions.values():
+        # 策略平掉的可能是手工开的仓，推导结果会出现负数；归属持仓以 0 为下限，不表示反向持仓。
+        item["long"] = max(0, item["long"])
+        item["short"] = max(0, item["short"])
     pending = connection.execute(
         """
         SELECT symbol, direction, price, volume - filled_volume AS remaining FROM execution_orders

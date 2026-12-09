@@ -29,6 +29,7 @@ class DailyBarsRefresher(threading.Thread):
         self.last_success_date: str = ""
         self.last_error: str = ""
         self.last_summary: dict = {}
+        self.after_refresh = None  # 刷新完成后的回调（如重算市场判断），失败只记录
 
     def stop(self) -> None:
         self._stop.set()
@@ -123,6 +124,12 @@ class DailyBarsRefresher(threading.Thread):
             else:
                 self.last_error = ""
                 self.last_success_date = started.strftime("%Y-%m-%d")
+            if self.after_refresh is not None:
+                try:
+                    self.after_refresh()
+                    summary["after_refresh"] = "ok"
+                except Exception as exc:  # noqa: BLE001
+                    summary["after_refresh"] = f"失败：{str(exc)[:120]}"
             return {"ok": True, **summary}
         finally:
             self.running = False

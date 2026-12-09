@@ -5,8 +5,8 @@ const sidebarGroupForPage = {
   overview: "overview",
   market: "market",
   workbench: "workbench",
-  research: "workbench",
-  backtest: "workbench",
+  research: "market",
+  backtest: "market",
   experiments: "workbench",
   paper: "workbench",
   trade: "trade",
@@ -31,6 +31,12 @@ function setupSidebar() {
       if (view) setOverviewView(view);
       if (node.dataset.tradeView) setTradeView(node.dataset.tradeView);
       navigateTo(target);
+    });
+  });
+  document.querySelectorAll(".nav-item[data-view-link]").forEach((node) => {
+    node.addEventListener("click", () => {
+      setOverviewView(node.dataset.viewLink);
+      navigateTo("overview");
     });
   });
   document.querySelector("#nav-regime").addEventListener("click", () => {
@@ -86,16 +92,30 @@ function setSidebarCollapsed(collapsed, persist = true) {
 }
 
 const sidebarPageTitles = {
-  overview: "总览", market: "行情中心", workbench: "研究工作台", research: "研究工作台", backtest: "研究工作台",
+  overview: "总览", market: "行情中心", workbench: "研究工作台", research: "行情中心", backtest: "行情中心",
   experiments: "研究工作台", paper: "研究工作台", trade: "买入卖出", automation: "自动化交易", settings: "系统设置",
 };
 
+// 总览的「开始使用」是顶层项，「运行与风险」归入系统设置分组：按当前视图决定展开与高亮的分组。
+function sidebarGroupFor(page) {
+  if (page === "overview" && overviewView === "guide") return "guide";
+  if (page === "overview" && overviewView === "ops") return "settings";
+  return sidebarGroupForPage[page] || "overview";
+}
+
 function syncSidebar(page, mode) {
-  const group = sidebarGroupForPage[page] || "overview";
+  const group = sidebarGroupFor(page);
   renderTopbarCrumb(page, mode);
   document.querySelectorAll(".nav-group").forEach((node) => {
     node.classList.toggle("expanded", node.dataset.group === group);
   });
+  document.querySelectorAll(".nav-item[data-view-link]").forEach((node) => {
+    node.classList.toggle("active", page === "overview" && overviewView === node.dataset.viewLink);
+  });
+  if (page === "overview") {
+    document.querySelector('.nav-item[data-page="overview"]')?.classList.toggle("active", !["guide", "ops"].includes(overviewView));
+    document.querySelector('.nav-item[data-page="settings"]')?.classList.toggle("active", overviewView === "ops");
+  }
   document.querySelectorAll(".nav-sub-item").forEach((node) => {
     const { target, mode: itemMode, view } = node.dataset;
     let active = false;
@@ -121,7 +141,8 @@ function renderTopbarCrumb(page, mode) {
     return target === page && target !== "workbench" || target === page;
   });
   const title = document.createElement("strong");
-  title.textContent = sidebarPageTitles[page] || "总览";
+  title.textContent = page === "overview" && overviewView === "guide" ? "开始使用"
+    : page === "overview" && overviewView === "ops" ? "系统设置" : (sidebarPageTitles[page] || "总览");
   const sub = document.createElement("span");
   sub.textContent = subItem ? subItem.textContent : "";
   crumb.replaceChildren(title, sub);
@@ -129,7 +150,7 @@ function renderTopbarCrumb(page, mode) {
 
 // 总览模块的三个独立视图：账户与持仓 / 净值与风险 / 市场环境，互不堆叠。
 function setOverviewView(view) {
-  const known = ["guide", "account", "analytics", "market", "ops"];
+  const known = ["guide", "account", "analytics", "market", "ops", "judgment"];
   overviewView = known.includes(view) ? view : "account";
   document.querySelectorAll("#overview-page .overview-view").forEach((node) => {
     node.classList.toggle("hidden", node.dataset.view !== overviewView);
@@ -141,14 +162,17 @@ function setOverviewView(view) {
   }
   if (overviewView === "ops" && typeof loadOpsView === "function") loadOpsView();
   if (overviewView === "guide" && typeof loadGuide === "function") loadGuide();
+  if (overviewView === "judgment" && typeof loadMarketView === "function") loadMarketView();
   // 图表所在视图刚显示时画布尺寸才有效，借用 resize 流程重绘净值与雷达。
   window.dispatchEvent(new Event("resize"));
   window.scrollTo({ top: 0, behavior: "auto" });
 }
 
 // 买入卖出模块的两个独立视图：股票买卖（同花顺客户端）/ 期货交易（执行层），互不堆叠。
+const TRADE_VIEWS = ["stock", "futures", "futures-strategy", "futures-archive"];
+
 function setTradeView(view) {
-  tradeView = view === "futures" ? "futures" : "stock";
+  tradeView = TRADE_VIEWS.includes(view) ? view : "stock";
   applyTradeView(false);
 }
 
@@ -156,10 +180,11 @@ function applyTradeView(load) {
   const page = document.querySelector("#trade-page");
   const futures = document.querySelector("#futures-view");
   if (!page || !futures) return;
-  const showFutures = tradeView === "futures";
+  const showFutures = tradeView.startsWith("futures");
   if (showFutures) page.dataset.tradeView = "futures";
   else delete page.dataset.tradeView;
   futures.classList.toggle("hidden", !showFutures);
+  if (showFutures && typeof syncFuturesSubview === "function") syncFuturesSubview(tradeView);
   if (load && showFutures && typeof loadFuturesSnapshot === "function") loadFuturesSnapshot();
 }
 

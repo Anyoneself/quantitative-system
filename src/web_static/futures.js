@@ -28,9 +28,21 @@ let futuresDetailOpen = false;
 // ---------- 分区标签：交易 / 策略与信号 / 档案与报告 / 规格与设置 ----------
 function applyFuturesTab(tab) {
   futuresTab = ["trade", "risk", "strategy", "plan", "archive", "account"].includes(tab) ? tab : "trade";
+  const subview = futuresSubviewFor(futuresTab);
+  if (typeof tradeView !== "undefined" && tradeView !== subview) {
+    tradeView = subview;
+    if (typeof syncSidebar === "function" && typeof currentPage !== "undefined") syncSidebar(currentPage, null);
+    return;
+  }
+  renderFuturesTabState();
+}
+
+function renderFuturesTabState() {
+  renderFuturesKpis();
   document.querySelectorAll("#futures-view [data-futures-tab]").forEach((node) => {
     let show = node.dataset.futuresTab === futuresTab;
     if (node.id === "futures-order-detail") show = show && futuresDetailOpen;
+    if (node.id === "futures-strategy-detail") show = show && !node.classList.contains("hidden");
     if (node.id === "futures-reconcile-result") show = show && node.childElementCount > 0;
     node.classList.toggle("hidden", !show);
   });
@@ -50,7 +62,23 @@ function operatorToken() {
 }
 
 function futuresVisible() {
-  return currentPage === "trade" && typeof tradeView !== "undefined" && tradeView === "futures";
+  return currentPage === "trade" && typeof tradeView !== "undefined" && String(tradeView).startsWith("futures");
+}
+
+// 侧栏三个期货子项各带两个小标签：期货交易（交易 / 风控与通道）、策略与信号（策略 / 信号与计划）、档案与设置（档案与报告 / 账户与规格）。
+const FUTURES_SUBVIEW_TABS = { futures: ["trade", "risk"], "futures-strategy": ["strategy", "plan"], "futures-archive": ["archive", "account"] };
+
+function futuresSubviewFor(tab) {
+  return Object.keys(FUTURES_SUBVIEW_TABS).find((key) => FUTURES_SUBVIEW_TABS[key].includes(tab)) || "futures";
+}
+
+function syncFuturesSubview(subview) {
+  const allowed = FUTURES_SUBVIEW_TABS[subview] || FUTURES_SUBVIEW_TABS.futures;
+  if (!allowed.includes(futuresTab)) futuresTab = allowed[0];
+  document.querySelectorAll("[data-futures-tab-button]").forEach((button) => {
+    button.classList.toggle("hidden", !allowed.includes(button.dataset.futuresTabButton));
+  });
+  renderFuturesTabState();
 }
 
 async function futuresRequest(path, body) {
@@ -159,8 +187,10 @@ function scheduleFuturesPoll() {
 }
 
 function renderFuturesSnapshot(payload) {
+  futuresLastSnapshot = payload;
   renderFuturesStatus(payload.status);
   renderFuturesRisk(payload.risk);
+  renderFuturesKpis();
   const account = payload.account || {};
   setText("#futures-balance", formatOptionalNumber(account.balance));
   setText("#futures-available", formatOptionalNumber(account.available));
@@ -185,14 +215,146 @@ function futuresRow(cells) {
   return row;
 }
 
-function futuresEmptyRow(body, span, text) {
+function futuresEmptyRow(body, span, text, action) {
   const row = document.createElement("tr");
   const cell = document.createElement("td");
   cell.colSpan = span;
   cell.className = "futures-empty";
   cell.textContent = text;
+  if (action) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "text-button table-empty-action";
+    button.textContent = action.label;
+    button.addEventListener("click", action.onClick);
+    cell.append(button);
+  }
   row.append(cell);
   body.replaceChildren(row);
+}
+
+// ---------- 关键指标条：按当前子视图显示 6 项左右的数字，避免页面只有一张表 ----------
+let futuresLastSnapshot = null;
+let futuresLastSummary = null;
+let futuresLastHistoryCount = null;
+
+function kpiCell(label, value, tone) {
+  const cell = document.createElement("div");
+  const name = document.createElement("span");
+  name.textContent = label;
+  const strong = document.createElement("strong");
+  strong.textContent = value;
+  if (tone) strong.dataset.tone = tone;
+  cell.append(name, strong);
+  return cell;
+}
+
+// ---------- 快捷操作：按当前子视图给出 3-4 个最常用动作 ----------
+function quickButton(label, onClick, primary = false) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = primary ? "primary-button" : "secondary-button";
+  button.textContent = label;
+  button.addEventListener("click", onClick);
+  return button;
+}
+
+function renderFuturesQuick() {
+  const strip = document.querySelector("#futures-quick");
+  if (!strip) return;
+  const subview = typeof tradeView !== "undefined" ? tradeView : "futures";
+  const buttons = [];
+  if (subview === "futures-strategy") {
+    buttons.push(quickButton("新建策略", () => openFuturesStrategyForm(null), true));
+    buttons.push(quickButton("立即求值规则", () => document.querySelector("#futures-strategies-run").click()));
+    buttons.push(quickButton("去信号与计划 →", () => applyFuturesTab("plan")));
+  } else if (subview === "futures-archive") {
+    buttons.push(quickButton("查今日档案", () => {
+      applyFuturesTab("archive");
+      document.querySelector("#futures-history-date").value = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+      document.querySelector("#futures-history-form").requestSubmit();
+    }, true));
+    buttons.push(quickButton("生成今日日报", () => { applyFuturesTab("archive"); document.querySelector("#futures-report-form").requestSubmit(); }));
+    buttons.push(quickButton("记录账户快照", () => { applyFuturesTab("account"); document.querySelector("#futures-snapshot-now").click(); }));
+  } else {
+    buttons.push(quickButton("读取行情", () => { applyFuturesTab("trade"); document.querySelector("#futures-quote").click(); }, true));
+    if (!futuresStatus?.live) buttons.push(quickButton("设置标记价", () => { applyFuturesTab("trade"); document.querySelector("#futures-mark-price").focus(); }));
+    buttons.push(quickButton("对账核实", () => { applyFuturesTab("risk"); document.querySelector("#futures-reconcile").click(); }));
+    buttons.push(quickButton(futuresStatus?.halted ? "恢复新增委托" : "暂停新增委托", () => {
+      applyFuturesTab("risk");
+      document.querySelector(futuresStatus?.halted ? "#futures-resume" : "#futures-halt").click();
+    }));
+  }
+  strip.replaceChildren(...buttons);
+}
+
+async function loadFuturesStrategyDetail(item) {
+  const section = document.querySelector("#futures-strategy-detail");
+  section.classList.remove("hidden");
+  setText("#futures-strategy-detail-title", `${item.name} v${item.version}`);
+  setText("#futures-strategy-detail-summary", "正在读取...");
+  try {
+    const payload = await futuresRequest(`/strategies/${encodeURIComponent(item.id)}`);
+    const strategy = payload.strategy;
+    setText("#futures-strategy-detail-summary",
+      `${FUTURES_STRATEGY_STATUS[strategy.status] || strategy.status} · 负责人 ${strategy.owner || "--"} · 范围 ${strategy.symbols.length ? strategy.symbols.join(", ") : "不限"} · 预算 ${formatOptionalNumber(strategy.budget_margin, 0)} · 单合约上限 ${strategy.max_position_volume} 手${strategy.description ? ` · ${strategy.description}` : ""}`);
+    const versions = document.querySelector("#futures-strategy-versions");
+    versions.replaceChildren(...payload.versions.map((version) => futuresListItem(
+      `v${version.version} · ${new Date(version.created_at * 1000).toLocaleString("zh-CN")} · 预算 ${formatOptionalNumber(version.payload.budget_margin, 0)}${version.payload.rule ? ` · 规则 ${version.payload.rule.type} ${version.payload.rule.symbol}` : ""}${version.payload.auto_execute ? " · 自动执行" : ""}`)));
+    const exposure = document.querySelector("#futures-strategy-exposure");
+    const positions = Object.entries(strategy.usage?.positions || {});
+    exposure.replaceChildren(...(positions.length ? positions.map(([symbol, pos]) => futuresListItem(
+      `${symbol}：多 ${pos.long} / 空 ${pos.short} 手，最近成交价 ${formatOptionalNumber(pos.last_price)}`)) : [futuresListItem("暂无归属持仓")]));
+    const orders = document.querySelector("#futures-strategy-orders");
+    orders.replaceChildren(...(payload.orders.length ? payload.orders.slice(0, 8).map((order) => futuresListItem(
+      `${new Date(order.created_at * 1000).toLocaleString("zh-CN")} ${futuresDirectionLabel(order.direction)}${FUTURES_OFFSET_LABELS[order.offset] || order.offset} ${order.symbol} ${order.volume} 手 · ${FUTURES_STATUS_LABELS[order.status] || order.status}`)) : [futuresListItem("暂无归属委托")]));
+    section.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  } catch (error) {
+    setText("#futures-strategy-detail-summary", `读取失败：${error.message}`);
+  }
+}
+
+function renderFuturesKpis() {
+  renderFuturesQuick();
+  const strip = document.querySelector("#futures-kpis");
+  if (!strip) return;
+  const snap = futuresLastSnapshot || {};
+  const orders = snap.orders || [];
+  const fills = snap.fills || [];
+  const account = snap.account || {};
+  const status = futuresStatus || {};
+  const subview = typeof tradeView !== "undefined" ? tradeView : "futures";
+  const cells = [];
+  if (subview === "futures-strategy") {
+    const active = futuresStrategies.filter((s) => s.status === "ACTIVE");
+    const withRule = active.filter((s) => s.rule);
+    const summary = futuresLastSummary || {};
+    const today = new Date().toDateString();
+    cells.push(kpiCell("启用策略", `${active.length} / ${futuresStrategies.length}`));
+    cells.push(kpiCell("配置规则", `${withRule.length} 个${withRule.some((s) => s.auto_execute) ? " · 含自动" : ""}`));
+    cells.push(kpiCell("预算合计", formatOptionalNumber(summary.allocated_budget, 0)));
+    cells.push(kpiCell("已占用 / 预占", formatOptionalNumber(summary.committed, 0)));
+    cells.push(kpiCell("待处理信号", String(futuresSignals.filter((s) => s.status === "NEW").length)));
+    cells.push(kpiCell("今日信号", String(futuresSignals.filter((s) => new Date(s.created_at * 1000).toDateString() === today).length)));
+  } else if (subview === "futures-archive") {
+    const count = (statusName) => orders.filter((o) => o.status === statusName).length;
+    cells.push(kpiCell("今日委托", String(orders.length)));
+    cells.push(kpiCell("全部成交", String(count("FILLED")), "ok"));
+    cells.push(kpiCell("已拒绝", String(count("REJECTED")), count("REJECTED") ? "warn" : ""));
+    cells.push(kpiCell("结果未知", String(count("UNKNOWN")), count("UNKNOWN") ? "bad" : ""));
+    cells.push(kpiCell("今日成交手数", String(fills.reduce((sum, f) => sum + (f.volume || 0), 0))));
+    cells.push(kpiCell("日终记录", futuresLastHistoryCount === null ? "--" : `${futuresLastHistoryCount} 天`));
+  } else {
+    const open = orders.filter((o) => ["PENDING", "SUBMITTED", "PARTIAL"].includes(o.status)).length;
+    const marginRatio = account.balance ? (account.margin || 0) / account.balance : null;
+    cells.push(kpiCell("通道", status.live ? "CTP 真实" : "本地模拟", status.live ? "warn" : ""));
+    cells.push(kpiCell("新增委托", status.halted ? "已暂停" : "允许", status.halted ? "bad" : "ok"));
+    cells.push(kpiCell("持仓合约", String((snap.positions || []).length)));
+    cells.push(kpiCell("保证金占用率", marginRatio === null ? "--" : `${(marginRatio * 100).toFixed(1)}%`, marginRatio !== null && marginRatio > 0.6 ? "warn" : ""));
+    cells.push(kpiCell("今日委托 / 未完成", `${orders.length} / ${open}`, open ? "warn" : ""));
+    cells.push(kpiCell("今日成交", `${fills.length} 笔 · ${fills.reduce((sum, f) => sum + (f.volume || 0), 0)} 手`));
+  }
+  strip.replaceChildren(...cells);
 }
 
 function futuresIdCell(id) {
@@ -241,7 +403,7 @@ function futuresActionCell(order, { allowCancel }) {
 function renderFuturesPositions(positions) {
   const body = document.querySelector("#futures-positions");
   if (!positions.length) {
-    futuresEmptyRow(body, 5, "暂无持仓");
+    futuresEmptyRow(body, 5, "暂无持仓：左侧下单成交后显示多空手数与均价。");
     return;
   }
   body.replaceChildren(...positions.map((position) => futuresRow([
@@ -273,7 +435,7 @@ function futuresOwnerLabel(order) {
 function renderFuturesOrders(orders) {
   const body = document.querySelector("#futures-orders");
   if (!orders.length) {
-    futuresEmptyRow(body, 10, "暂无委托");
+    futuresEmptyRow(body, 10, "今日暂无委托；历史委托在「期货档案与设置 › 档案与报告」查询。");
     return;
   }
   const sorted = [...orders].sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
@@ -283,7 +445,7 @@ function renderFuturesOrders(orders) {
 function renderFuturesFills(fills) {
   const body = document.querySelector("#futures-fills");
   if (!fills.length) {
-    futuresEmptyRow(body, 6, "暂无成交");
+    futuresEmptyRow(body, 6, "今日暂无成交。");
     return;
   }
   const sorted = [...fills].sort((a, b) => (b.at || 0) - (a.at || 0)).slice(0, 100);
@@ -633,8 +795,11 @@ function renderFuturesSignals(signals) {
   });
   if ([...select.options].some((option) => option.value === current)) select.value = current;
   if (!signals.length) {
-    futuresEmptyRow(body, 10, "暂无信号");
+    futuresEmptyRow(body, 10, "暂无信号：可手动登记，或在「策略」里配置规则后点“立即求值规则”。", {
+      label: "登记信号 →", onClick: () => document.querySelector("#futures-signal-new").click(),
+    });
     updateFuturesSignalButtons();
+    renderFuturesKpis();
     return;
   }
   body.replaceChildren(...signals.map((signal) => {
@@ -657,12 +822,15 @@ function renderFuturesSignals(signals) {
     ]);
   }));
   updateFuturesSignalButtons();
+  renderFuturesKpis();
 }
 
 function renderFuturesAccountHistory(snapshots) {
   const body = document.querySelector("#futures-account-history");
+  futuresLastHistoryCount = snapshots.length;
+  renderFuturesKpis();
   if (!snapshots.length) {
-    futuresEmptyRow(body, 8, "尚无日终记录；收盘后调度器会自动记录，也可点“记录当前”");
+    futuresEmptyRow(body, 8, "尚无日终记录；收盘后调度器会自动记录。", { label: "记录当前 →", onClick: () => document.querySelector("#futures-snapshot-now").click() });
     return;
   }
   body.replaceChildren(...snapshots.map((item) => {
@@ -1203,7 +1371,9 @@ function renderFuturesBudgetSummary(summary) {
 
 function renderFuturesStrategies(strategies, summary) {
   futuresStrategies = strategies;
+  futuresLastSummary = summary || null;
   renderFuturesBudgetSummary(summary);
+  renderFuturesKpis();
   const body = document.querySelector("#futures-strategies");
   const selects = [document.querySelector("#futures-strategy"), document.querySelector("#futures-plan-strategy")];
   selects.forEach((select) => {
@@ -1219,7 +1389,7 @@ function renderFuturesStrategies(strategies, summary) {
     if ([...select.options].some((option) => option.value === current)) select.value = current;
   });
   if (!strategies.length) {
-    futuresEmptyRow(body, 11, "尚未登记策略；未归属策略的委托按手工委托记录");
+    futuresEmptyRow(body, 11, "尚未登记策略；未归属策略的委托按手工委托记录。", { label: "新建策略 →", onClick: () => openFuturesStrategyForm(null) });
     return;
   }
   body.replaceChildren(...strategies.map((item) => {
@@ -1253,8 +1423,14 @@ function renderFuturesStrategies(strategies, summary) {
     const ruleText = item.rule
       ? `${item.rule.type === "ma_cross" ? `MA${item.rule.fast}/${item.rule.slow}` : `突破${item.rule.lookback}`} ${item.rule.symbol} ${item.rule.lots} 手${item.auto_execute ? " · 自动" : ""}`
       : "无";
+    const nameButton = document.createElement("button");
+    nameButton.type = "button";
+    nameButton.className = "text-button futures-detail-button futures-strategy-name";
+    nameButton.textContent = item.name;
+    nameButton.title = "查看版本历史、归属持仓与最近委托";
+    nameButton.addEventListener("click", () => loadFuturesStrategyDetail(item));
     return futuresRow([
-      item.name, item.owner || "--", status, `v${item.version}`, item.symbols.length ? item.symbols.join(", ") : "不限", ruleText,
+      nameButton, item.owner || "--", status, `v${item.version}`, item.symbols.length ? item.symbols.join(", ") : "不限", ruleText,
       formatOptionalNumber(item.budget_margin, 0),
       `${formatOptionalNumber(item.usage.margin_used, 0)} / ${formatOptionalNumber(item.usage.margin_reserved, 0)}`,
       formatOptionalNumber(item.usage.budget_left, 0), String(item.usage.held_lots), actions,
@@ -1283,6 +1459,9 @@ async function changeFuturesStrategyStatus(item, next) {
 }
 
 document.querySelector("#futures-strategy-new").addEventListener("click", () => openFuturesStrategyForm(null));
+document.querySelector("#futures-strategy-detail-close").addEventListener("click", () => {
+  document.querySelector("#futures-strategy-detail").classList.add("hidden");
+});
 document.querySelector("#futures-strategy-cancel").addEventListener("click", () => {
   document.querySelector("#futures-strategy-form").classList.add("hidden");
 });

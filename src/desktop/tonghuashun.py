@@ -32,6 +32,13 @@ MESSAGES = {
     "TRADE_SUBMIT_AMBIGUOUS": "已填写委托但未能唯一识别买入/卖出按钮，请在客户端手动点击并确认。",
     "TRADE_SIDE_MISMATCH": "交易页当前方向与委托方向不一致，且未能自动切换买入/卖出页签，请在客户端切换后重试。",
     "TRADE_FIELD_CHANGED": "按下前回读发现客户端改写了委托字段，已停止，未点击买入/卖出。",
+    "TRADE_CLICK_NOT_ALLOWED": "只允许点击模拟/A股切换、买卖方向、重填及页签按钮。",
+    "TRADE_CLICK_AMBIGUOUS": "未能在客户端唯一找到该按钮。",
+    "TRADE_CONFIRM_REAL_ACCOUNT": "当前交易页不是模拟盘，系统不会点击确认按钮。",
+    "TRADE_DIALOG_MISSING": "没有检测到确认弹窗。",
+    "TRADE_SYMBOL_UNRESOLVED": "客户端未解析该证券（涨跌停价位未出现），未提交委托；请检查代码或行情连接。",
+    "TRADE_DIALOG_NOT_CONFIRMATION": "当前弹窗不是委托确认，未点击。",
+    "TRADE_CONFIRM_AMBIGUOUS": "确认弹窗按钮不唯一，未点击。",
     "TRADE_FILL_FAILED": "自动填单助手执行失败，未提交任何委托；请在客户端核对表单。",
 }
 
@@ -107,7 +114,10 @@ def parse_snapshot(tree):
     if any(item.get("role") in ("AXSecureTextField", "AXSheet")
            or item.get("subrole") in ("AXDialog", "AXSystemDialog") for item in all_nodes):
         raise BridgeError("TRADE_PAGE_REQUIRED")
-    if not any(re.fullmatch(r"平安证券(?:\s+[—–\-]+)?", text) for text in _texts(tree)):
+    page_texts = _texts(tree)
+    real_account = any(re.fullmatch(r"平安证券(?:\s+[—–\-]+)?", text) for text in page_texts)
+    simulated_account = any(re.fullmatch(r"模拟练习", text) for text in page_texts)
+    if real_account == simulated_account:
         raise BridgeError("TRADE_PAGE_REQUIRED")
     labels = {"总资产": "total_assets", "总市值": "market_value", "资金余额": "cash_balance",
               "可用金额": "available_cash", "可取金额": "withdrawable_cash"}
@@ -184,7 +194,8 @@ def parse_snapshot(tree):
             or abs(market_sum - amounts["market_value"]) > Decimal("0.05")):
         raise BridgeError("INCOMPLETE_SNAPSHOT", "持仓市值与账户市值不一致，未更新快照。")
     return {
-        "broker": "平安证券", "source": "tonghuashun_macos_accessibility",
+        "broker": "平安证券" if real_account else "同花顺模拟练习", "source": "tonghuashun_macos_accessibility",
+        "account_mode": "REAL" if real_account else "SIMULATION",
         "account_id_verified": False,
         "funds": {key: str(value.quantize(Decimal("0.01"))) for key, value in amounts.items()},
         "funds_reconciliation": {"scope": "client_display", "cash_basis": cash_basis},
@@ -434,6 +445,139 @@ class TonghuashunBridge:
         return {"connection": self._response(self._state()), "draft": draft,
                 "fill": {**result, "submitted": False, "confirmation_required": True,
                          "filled_at": self.clock().isoformat()}}
+
+    def click_control(self, payload):
+        from desktop.trading import TradeInputError
+        if not hasattr(self.client, "click_control"):
+            raise BridgeError("ACTION_UNAVAILABLE", "当前客户端连接不支持页面点击。")
+        if not isinstance(payload, dict) or set(payload) != {"title"} or not isinstance(payload["title"], str):
+            raise TradeInputError("页面点击只接受按钮标题。")
+        if not self.lock.acquire(blocking=False):
+            raise BridgeError("BUSY", "客户端操作进行中，请稍后重试。")
+        try:
+            state = self._state()
+            if state["code"] != "READY_TO_READ":
+                raise BridgeError(state["code"])
+            return {"connection": self._response(state), "click": self.client.click_control(payload["title"])}
+        finally:
+            self.lock.release()
+
+    def dismiss_dialog(self):
+        if not hasattr(self.client, "dismiss_dialog"):
+            raise BridgeError("ACTION_UNAVAILABLE", "当前客户端连接不支持关闭弹窗。")
+        if not self.lock.acquire(blocking=False):
+            raise BridgeError("BUSY", "客户端操作进行中，请稍后重试。")
+        try:
+            return {"connection": self._response(self._state()), "dismiss": self.client.dismiss_dialog()}
+        finally:
+            self.lock.release()
+
+    def confirm_simulated_order(self):
+        """只在客户端页面被判定为模拟盘时点击确认弹窗；判定在辅助功能进程内再次执行。"""
+        if not hasattr(self.client, "confirm_dialog"):
+            raise BridgeError("ACTION_UNAVAILABLE", "当前客户端连接不支持弹窗确认。")
+        if not self.lock.acquire(blocking=False):
+            raise BridgeError("BUSY", "客户端操作进行中，请稍后重试。")
+        try:
+            state = self._state()
+            if state["code"] != "READY_TO_READ":
+                raise BridgeError(state["code"])
+            return {"connection": self._response(state), "confirm": self.client.confirm_dialog()}
+        finally:
+            self.lock.release()
+
+    def place_simulated_order(self, payload):
+        """模拟盘全流程：同步 → 草稿 → 填单并按确定买入/卖出 → 确认弹窗 → 读取委托页核对。
+        每一步都要求客户端页面为模拟练习账户；实盘页面在同步、填单和确认三处分别拒绝。"""
+        from desktop.trading import TradeInputError, validate_trade_input
+        if not hasattr(self.client, "confirm_dialog"):
+            raise BridgeError("ACTION_UNAVAILABLE", "当前客户端连接不支持模拟盘下单。")
+        ticket = validate_trade_input(payload)
+        prelude = {}
+        try:
+            prelude["dismiss"] = self.dismiss_dialog()["dismiss"]  # 关掉残留的警告/确认弹窗（确认弹窗只按取消）
+        except BridgeError as exc:
+            prelude["dismiss"] = {"error": exc.code}
+        try:
+            prelude["reset"] = self.click_control({"title": "重填"})["click"]
+        except BridgeError as exc:
+            prelude["reset"] = {"error": exc.code}
+        state = self.perform("sync")
+        if state["stale"] or (state["snapshot"] or {}).get("account_mode") != "SIMULATION":
+            raise BridgeError("TRADE_CONFIRM_REAL_ACCOUNT", "同步到的账户不是模拟练习账户，模拟盘流程已停止。")
+        filled = self.fill_trade({**ticket, "press_submit": True})
+        report = {"prelude": prelude, "draft": filled["draft"], "fill": filled["fill"], "confirm": None, "orders": None}
+        if not filled["fill"].get("submit_pressed"):
+            return {"connection": filled["connection"], **report}
+        confirmation = filled["fill"]["confirmation"]
+        if not confirmation["detected"]:
+            report["note"] = "未检测到确认弹窗；可能客户端已直接提交或弹窗未被识别，请核对委托页。"
+        else:
+            if confirmation.get("kind") != "confirmation":
+                # 客户端先弹出警告（本客户端会先提示“请输入正确的委托价格”，关闭后才弹出委托确认）：
+                # 关闭警告后再等一次确认弹窗；仍没有确认弹窗才视为拒绝。
+                report["warning"] = confirmation["texts"]
+                try:
+                    report["follow_up"] = self.dismiss_dialog()["dismiss"]
+                except BridgeError as exc:
+                    report["follow_up"] = {"error": exc.code, **exc.extra}
+                confirmation = self._wait_for_confirmation()
+                if confirmation is None:
+                    report["note"] = f"客户端拒绝委托：{' '.join(report['warning'])}"
+                    return {"connection": self._response(self._state()), **report}
+                report["fill"]["confirmation"] = confirmation
+            report["confirm"] = self.confirm_simulated_order()["confirm"]
+            if report["confirm"].get("follow_up_texts"):
+                try:
+                    report["follow_up"] = self.dismiss_dialog()["dismiss"]
+                except BridgeError as exc:
+                    report["follow_up"] = {"error": exc.code, **exc.extra}
+        report["orders"] = self.read_orders(ticket["symbol"])
+        return {"connection": self._response(self._state()), **report}
+
+    def _wait_for_confirmation(self, attempts=6, delay=0.5):
+        import time
+        for _ in range(attempts):
+            time.sleep(delay)
+            try:
+                probe = self.client.probe_trade_form()
+            except BridgeError:
+                continue
+            texts = [item["text"] or item["title"] for item in probe.get("controls", [])
+                     if (item["in_sheet"] or item["window_subrole"] == "AXDialog") and item["role"] == "AXStaticText"
+                     and (item["text"] or item["title"])]
+            if any("是否确认" in (text or "") for text in texts):
+                buttons = [item["title"] for item in probe.get("controls", [])
+                           if (item["in_sheet"] or item["window_subrole"] == "AXDialog") and item["role"] == "AXButton"]
+                return {"detected": True, "kind": "confirmation", "texts": texts, "buttons": buttons}
+        return None
+
+    def read_orders(self, symbol):
+        """切到“委托”页读取含该证券的行，再切回“持仓”；读取失败不抛出。"""
+        result = {"rows": [], "headers": [], "error": None}
+        try:
+            self.click_control({"title": "委托"})
+            tree = self.client.read()
+            for table in (item for item in _nodes(tree) if item.get("role") == "AXTable"):
+                headers = [item["text"].strip() for item in _nodes(table)
+                           if item.get("role") == "AXButton" and item.get("text", "").strip()]
+                if "证券代码" not in headers:
+                    continue
+                for row in (item for item in _nodes(table) if item.get("role") == "AXRow"):
+                    values = [" ".join(_texts(cell)) for cell in row.get("children", [])]
+                    if symbol in values:
+                        result["rows"].append(dict(zip(headers, values)) if len(values) == len(headers) else values)
+                result["headers"] = headers
+                if result["rows"]:
+                    break
+        except Exception as exc:
+            result["error"] = str(exc) or exc.__class__.__name__
+        finally:
+            try:
+                self.click_control({"title": "持仓"})
+            except Exception:
+                pass
+        return result
 
     def configure_automation(self, payload):
         if not self.lock.acquire(blocking=False):
